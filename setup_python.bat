@@ -6,14 +6,23 @@ echo =============================================
 echo  Video Content Analyzer - Python setup
 echo =============================================
 echo.
-echo プロジェクト内 runtime\python\ にスタンドアロン CPython 3.10 を同梱し、
+echo プロジェクト内 runtime\python\ にスタンドアロン CPython 3.11 を同梱し、
 echo そこから .venv を作成して依存パッケージをインストールします。
 echo （システムの Python / conda には依存しません）
 echo.
 
-set "PY_URL=https://github.com/astral-sh/python-build-standalone/releases/download/20260825/cpython-3.10.21%%2B20260825-x86_64-pc-windows-msvc-install_only.tar.gz"
+set "PY_URL=https://github.com/astral-sh/python-build-standalone/releases/download/20260825/cpython-3.11.16%%2B20260825-x86_64-pc-windows-msvc-install_only.tar.gz"
 set "PY_DIR=%~dp0runtime\python"
 set "PY_EXE=%PY_DIR%\python\python.exe"
+
+rem 以前の版で取得した別バージョン（3.10 等）が残っていれば入れ替える
+if exist "%PY_EXE%" (
+    "%PY_EXE%" -c "import sys; sys.exit(0 if sys.version_info[:2] == (3, 11) else 1)"
+    if errorlevel 1 (
+        echo   同梱 Python が 3.11 ではないため入れ替えます
+        rmdir /s /q "%PY_DIR%\python"
+    )
+)
 
 if exist "%PY_EXE%" (
     echo [1/3] 同梱 Python は取得済み: "%PY_EXE%"

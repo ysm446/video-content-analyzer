@@ -41,7 +41,7 @@
 
 | ソフトウェア | バージョン |
 |---|---|
-| Python | 不要（`setup_python.bat` が 3.10 をプロジェクト内に同梱） |
+| Python | 不要（`setup_python.bat` が 3.11 をプロジェクト内に同梱） |
 | Node.js + npm | Electron 実行用 |
 | ffmpeg | PATH にあること（無い場合は 設定 → ランタイム からインストール可） |
 | CUDA（任意） | GPU 推論を使う場合（強く推奨） |
@@ -54,7 +54,7 @@
 setup_python.bat
 ```
 
-`runtime\python\` にスタンドアロン CPython 3.10（python-build-standalone）をダウンロードして同梱し、
+`runtime\python\` にスタンドアロン CPython 3.11（python-build-standalone）をダウンロードして同梱し、
 そこから `.venv` を作成して依存パッケージ（torch は cu130 ホイール）をインストールします。
 システムの Python や conda には依存しないため、それらを削除・更新してもアプリは影響を受けません。
 

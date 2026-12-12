@@ -1,5 +1,18 @@
 # 変更履歴
 
+## 2026-12-12
+- **同梱 Python を 3.10 から 3.11 に変更**（文字起こしエンジンに Cohere Transcribe 2.0 を追加する検討の前提）
+  - 3.10 では transformers が 5.20.2 までしか入らず、Cohere Transcribe 2.0 が要求する 5.27 以上を入れられない
+    （numpy も 2.2.6 で止まっていた）
+  - `setup_python.bat` は python-build-standalone 20260825 の CPython 3.11.16 を取得する。`runtime\python\` に
+    3.11 以外の Python が残っていれば入れ替える（`.venv` は従来どおり毎回作り直し）
+  - 検証: スクラッチパッドの 3.11 venv に torch cu130 と requirements.txt を入れて確認（torch 2.14.1+cu130 /
+    transformers 5.27.1 / numpy 2.4.6 / ctranslate2 4.9.2）。Blackwell GPU で torch と CTranslate2 が CUDA を使えること、
+    backend 各モジュールの import、Windows 音声合成で作った日本語の合成動画で
+    faster-whisper large-v3-turbo（GPU）→ wav2vec2 整列が正しく動くことを確認。
+    既存 `.venv` の再構築と Electron からの起動は未確認
+  - CLAUDE.md / README / goals.md の Python バージョン表記を更新。plan.md に Cohere Transcribe 2.0 の検討項目を追加
+
 ## 2026-11-09
 - **深度推定による 2.5D 表示をプロトタイプで検証し、見送りに決定**（アプリのコード変更なし）
   - Video Depth Anything（Small）で深度動画を生成し、単体の HTML ビューアで 3 方式の 2.5D 表示を比較。

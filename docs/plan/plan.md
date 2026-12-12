@@ -1,9 +1,20 @@
 # ロードマップ（これからやること）
 
-最終更新: 2026-10-21
+最終更新: 2026-12-12
 
 完了した作業は [progress.md](progress.md) と [changelog.md](../changelog.md) に記録する。
 完了した大型計画は [archive/](archive/) に移す（例: ASR の Whisper 移行計画）。
+
+## 文字起こしエンジンに Cohere Transcribe 2.0 を追加（検討中・2026-12-12）
+
+Whisper を置き換えるのではなく、エンジンの選択肢（faster-whisper / whisperx に並ぶ 3 つ目）として追加する方向。
+
+- [x] 前提として同梱 Python を 3.11 に更新（2026-12-12。progress.md 参照）
+- [ ] 既存 `.venv` を `setup_python.bat` で 3.11 に作り直し、アプリ全体を実機確認
+- [ ] 日本語の精度・字幕タイミング・速度・VRAM を Whisper（＋WhisperX 整列）と比較
+      （実音声が必要。どの動画で比べるかはユーザーと相談）
+- 注意点: 対応は 14 言語のみ（対応外の言語は Whisper に戻す）、判定した言語を返さない、
+  日本語の時刻精度はモデルカードで未検証、transformers 経由だと faster-whisper より遅い可能性
 
 ## 実機確認（次にやるべきこと）
 

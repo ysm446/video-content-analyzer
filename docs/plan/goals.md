@@ -41,7 +41,8 @@
   **生成した質問はキャッシュ（data.json）に保存しない**
 - **キャッシュ**: 解析成果物（SRT・data.json・サムネール）は `{動画名}.cache/` に集約。
   サムネールはサーバー側生成（ffmpeg 入力シーク、2026-07-04 決定）
-- **実行環境**: Windows 11 / Python venv `.venv`（torch は Blackwell 対応の cu130 ホイール）
+- **実行環境**: Windows 11 / Python venv `.venv`（ベースは同梱 CPython 3.11。torch は Blackwell 対応の cu130 ホイール）。
+  2026-12-12 に 3.10 → 3.11 へ変更（Cohere Transcribe 2.0 が要求する transformers 5.27 以上が 3.10 では入らないため）
 - **VRAM 制約**: 1台の GPU を共有するため、ASR は使用後アンロード、VL は明示アンロードまで常駐
 - **UI**: Electron 統合 UI。コンセプトは**シンプルかつスタイリッシュ**で、アートスタイル・
   デザインルールは [../design/style-guide.md](../design/style-guide.md) を唯一の基準とする
