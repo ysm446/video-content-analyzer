@@ -3922,7 +3922,9 @@
 
     // 暗黙の VL モデルロード（分析・チャット等の SSE で loading_model が来たとき）でも
     // モデルピルを明示ロードと同じ表示（ロード中: モデル名...）に統一するためのヘルパー。
-    // 各 SSE ハンドラは loading_model で begin、処理終了（finally）で end を呼ぶ
+    // 各 SSE ハンドラは implicitModelLoadTracker() を作り、イベントごとに onEvent、finally で finish を呼ぶ。
+    // バックエンドはロードが終わってから次のイベントを流すので、loading_model の次のイベントで
+    // ロード完了として表示を戻す（処理の終わりまで「ロード中」のままにしない）
     function beginImplicitModelLoad(){
       _modelLoading=true
       fetchReviewModelStatus()
@@ -3931,6 +3933,18 @@
       _modelLoading=false
       document.getElementById('modelStatusBtn').classList.remove('loading')
       fetchReviewModelStatus()
+    }
+
+    function implicitModelLoadTracker(){
+      let active=false
+      const end=()=>{ if(active){ active=false; endImplicitModelLoad() } }
+      return {
+        onEvent(event){
+          if(event.status==='loading_model'){ if(!active){ active=true; beginImplicitModelLoad() } }
+          else end()
+        },
+        finish:end,   // 接続エラー等でロード中のまま終わったときの後始末
+      }
     }
 
     let _modalSelectedId=null
@@ -4120,20 +4134,17 @@
       const targetVideo=state.videoPath
       setTaskTarget('analyze',targetVideo)
       resetSection('analyze')
-      let sawModelLoad=false
+      const modelLoad=implicitModelLoadTracker()
       const ac=beginCancelable()
       try{
         const res=await fetch(`${API}/review/analyze`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({reasoning_effort:getReasoningEffort(),video_path:targetVideo,max_frames:parseInt(document.getElementById('maxFrames').value),min_interval:MIN_INTERVAL,transcript:state.origTranscript,frame_mode:getFrameMode(),analysis_mode:getAnalysisMode(),output_lang:getOutputLang(),video_kind:getVideoKind()})})
         await readSSE(res,event=>{
+          modelLoad.onEvent(event)
           if(event.status==='done'&&state.videoPath!==targetVideo){
             // 別の動画に切り替わっている: 結果（未保存の下書き）は破棄し、ステータスだけ更新する
             finishDetachedTask('analyze','分析完了（別の動画を開いたため結果は破棄しました）'); return
           }
-          if(event.status==='loading_model'){
-            sawModelLoad=true
-            beginImplicitModelLoad()
-            setProgress('analyze',15,'モデルをロード中...')
-          }
+          if(event.status==='loading_model') setProgress('analyze',15,'モデルをロード中...')
           else if(event.status==='extracting_frames') setProgress('analyze',35,'フレーム抽出中...')
           else if(event.status==='analyzing') setProgress('analyze',60,`${event.count} 枚を分析中（${event.mode==='scene'?'シーン検出':'均等'}）`)
           else if(event.status==='outlining') setProgress('analyze',80,`字幕から章立てを作成中（目安 ${event.target} 章）`)
@@ -4152,7 +4163,7 @@
           else if(event.status==='error'){ setResult('analyze',false,event.message) }
         })
       }catch(e){ setResult('analyze',false,`接続エラー: ${e.message}`) }
-      finally{ endCancelable(ac); if(sawModelLoad) endImplicitModelLoad() }
+      finally{ endCancelable(ac); modelLoad.finish() }
       btn.disabled=!state.videoPath
     })
 
@@ -4221,7 +4232,7 @@
         elapsed.textContent=`${label}: ${s}秒`
       }
 
-      let sawModelLoad=false
+      const modelLoad=implicitModelLoadTracker()
       const ac=beginCancelable()
       const targetVideo=state.videoPath  // 回答中に別の動画へ切り替えたら、その動画の履歴には積まない
       // ストリーミング中の Markdown 再描画はトークンごとではなくフレームごとにまとめる
@@ -4240,7 +4251,8 @@
       try{
         const res=await fetch(`${API}/review/qa`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({reasoning_effort:getReasoningEffort(),video_path:state.videoPath,question:q,max_frames:parseInt(document.getElementById('maxFrames').value),min_interval:MIN_INTERVAL,transcript:state.origTranscript,frame_mode:getFrameMode(),history:state.qaChat.slice(-3),bookmarks:bookmarksForLlm()})})
         await readSSE(res,event=>{
-          if(event.status==='loading_model'){ sawModelLoad=true; beginImplicitModelLoad(); thinking.textContent='モデルをロード中...'; updateGlobalStatus('qa','running','モデルをロード中...') }
+          modelLoad.onEvent(event)
+          if(event.status==='loading_model'){ thinking.textContent='モデルをロード中...'; updateGlobalStatus('qa','running','モデルをロード中...') }
           else if(event.status==='extracting_frames'){ thinking.textContent='フレーム抽出中...'; updateGlobalStatus('qa','running','フレーム抽出中...') }
           else if(event.status==='answering'){ thinking.textContent='回答生成中...'; updateGlobalStatus('qa','running','回答生成中...') }
           else if(event.status==='qa_warning'){ updateGlobalStatus('qa','running',`注意: ${event.message}`) }
@@ -4282,7 +4294,7 @@
           else if(event.status==='error'){ thinking.textContent='エラー: '+event.message; stopQaTimer('エラー'); updateGlobalStatus('qa','error',event.message) }
         })
       }catch(e){ thinking.textContent='接続エラー: '+e.message; stopQaTimer('エラー'); updateGlobalStatus('qa','error',`接続エラー: ${e.message}`) }
-      finally{ endCancelable(ac); if(sawModelLoad) endImplicitModelLoad() }
+      finally{ endCancelable(ac); modelLoad.finish() }
       if(qaRaw && _renderPending) flushAnswer()
       _qaAnswering=false
       renderQaSuggestions()  // まず既存チップを会話の末尾に再表示
@@ -4314,7 +4326,7 @@
       const meta=state.tocData?.meta||{}
       beginCancelable()
       let reportPath=null
-      let sawModelLoad=false
+      const modelLoad=implicitModelLoadTracker()
       const useLlm=reportUseLlmChk.checked
       const maxImages=parseInt(reportImagesSel.value)||3
       const rebuild=reportRebuildChk.checked
@@ -4324,7 +4336,8 @@
         setProgress('report',5,'準備中...')
         const res=await fetch(`${API}/report/generate`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({video_path:state.videoPath,chapters,meta,max_images_per_chapter:maxImages,image_max_side:1280,use_llm:useLlm,transcript:useLlm?state.origTranscript:'',rebuild_chapters:rebuild,video_kind:videoKind,layout})})
         await readSSE(res,event=>{
-          if(event.status==='loading_model'){ sawModelLoad=true; beginImplicitModelLoad(); setProgress('report',5,'VL モデルをロード中...') }
+          modelLoad.onEvent(event)
+          if(event.status==='loading_model') setProgress('report',5,'VL モデルをロード中...')
           else if(event.status==='detecting_scenes') setProgress('report',10,'場面の切り替わりを検出中...')
           else if(event.status==='outlining') setProgress('report',14,`字幕から章立てを作成中（目安 ${event.target} 章）`)
           else if(event.status==='extracting'&&event.phase==='candidates') setProgress('report',15,`候補フレーム抽出中 (${event.current}/${event.total})`)
@@ -4342,7 +4355,7 @@
           else if(event.status==='error'){ setResult('report',false,event.message) }
         })
       }catch(e){ setResult('report',false,`接続エラー: ${e.message}`) }
-      finally{ endCancelable(); if(sawModelLoad) endImplicitModelLoad(); btn.classList.remove('running'); updateReportButton() }
+      finally{ endCancelable(); modelLoad.finish(); btn.classList.remove('running'); updateReportButton() }
       if(reportPath){ await loadReportPreview(); openReportModal() }
     })
 
