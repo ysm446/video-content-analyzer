@@ -262,6 +262,13 @@ UI を変更するときは、実装前に該当セクションを読み、実�
 - 左からアイコン → サムネール → テキスト（2行まで） → バッジ → `…` の順を守る
 - サムネールは `radius:4px`、地は `#000`、`object-fit` は一覧で `cover` / 詳細で `contain`
 
+### ドラッグ＆ドロップ（ファイル一覧の移動）
+- 掴んでいる行は `.dragging`（`opacity:.45`）。ドロップできる先だけを示す:
+  フォルダ行は `.drop-target`（`--accent-tint-bg` ＋ `outline:1px solid var(--accent-tint-border)`・`outline-offset:-1px`）、
+  ルートへのドロップは一覧全体（`.file-tree.drop-target`）に同じ outline。影は使わない
+- ドロップできない場所ではハイライトを出さず、カーソルも禁止（`dropEffect='none'`）にする
+- ファイルを動かす操作なので、ドロップ時に確認ダイアログを必ず挟む
+
 ### ランタイムのバージョン一覧（`.runtime-ver-list`）
 - 設定 → ランタイム の llama.cpp で、インストール済みバージョンを 1 行ずつ並べる
 - 行は `radius:6px`・`padding:4px 8px`・12px、ホバーで `surface2`。左から名前（1行で省略・`title` に全文）→

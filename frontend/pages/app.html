@@ -130,6 +130,10 @@
     .file-row.editing{cursor:default}
     .file-rename-input{flex:1;min-width:0;background:var(--bg);border:1px solid var(--accent);color:var(--text);border-radius:6px;padding:3px 8px;font-size:12.5px;font-family:inherit}
     .file-row.active{background:var(--accent-tint-bg);color:var(--accent)}
+    /* ドラッグ＆ドロップでの移動: 掴んでいる行は薄く、ドロップ先（フォルダ行 / ルート＝一覧全体）はアクセントのティントで示す */
+    .file-row.dragging{opacity:.45}
+    .file-row.drop-target{background:var(--accent-tint-bg);outline:1px solid var(--accent-tint-border);outline-offset:-1px}
+    .file-tree.drop-target{outline:1px solid var(--accent-tint-border);outline-offset:-1px}
     .file-row-caret{display:inline-flex;align-items:center;justify-content:center;color:var(--text-dim);flex-shrink:0;transition:transform .12s ease}
     .file-row-caret svg.lucide{width:13px;height:13px;stroke-width:2.4}
     .file-row.expanded .file-row-caret{transform:rotate(90deg)}
@@ -3154,14 +3158,14 @@
         ?`<img class="file-row-thumb" loading="lazy" src="${escHtml(fileThumbUrl(v))}" alt="">`
         :'<span class="file-row-icon"><i data-lucide="film"></i></span>'
       const subLine=subText?`<span class="file-row-sub">${escHtml(subText)}</span>`:''
-      return `<div class="file-row file-row-video" data-video-path="${escHtml(v.path)}" title="${escHtml(v.name)}" tabindex="0">${thumb}<span class="file-row-name">${escHtml(v.name)}${subLine}</span>${videoBadgesHtml(v)}${rowMoreBtnHtml(v.path)}</div>`
+      return `<div class="file-row file-row-video" data-video-path="${escHtml(v.path)}" title="${escHtml(v.name)}" tabindex="0"${fileState.searchQuery?'':' draggable="true"'}>${thumb}<span class="file-row-name">${escHtml(v.name)}${subLine}</span>${videoBadgesHtml(v)}${rowMoreBtnHtml(v.path)}</div>`
     }
 
     function folderRowHtml(f){
       if(fileState.editingPath===f.path) return renameRowHtml(f.path,true)
       const expanded=fileState.expanded.has(f.path)
       const open=fileState.menuPath===f.path
-      return `<div class="file-row file-row-folder${expanded?' expanded':''}" data-folder-path="${escHtml(f.path)}" title="${escHtml(f.name)}" tabindex="0">`
+      return `<div class="file-row file-row-folder${expanded?' expanded':''}" data-folder-path="${escHtml(f.path)}" title="${escHtml(f.name)}" tabindex="0" draggable="true">`
         +'<span class="file-row-caret"><i data-lucide="chevron-right"></i></span>'
         +'<span class="file-row-icon"><i data-lucide="folder"></i></span>'
         +`<span class="file-row-name">${escHtml(f.name)}</span>`
@@ -3491,6 +3495,107 @@
       if(fileState.searchQuery){ await runFileSearch(fileState.searchQuery); return }
       if(fileState.children.has(parent)) await loadFolderChildren(parent)
       else renderFileTree()
+    }
+
+    // ---------- ドラッグ＆ドロップで動画・フォルダを別のフォルダへ移動 ----------
+    // ドロップ先: フォルダ行の上 → そのフォルダ / 動画行の上 → その動画があるフォルダ / それ以外 → ルート。
+    // ドロップ時に必ず確認を出す（掴み損ねで意図せず動くのを防ぐ）。検索結果の表示中は無効
+    let _dragItem=null
+    const _dirOf=p=>p.replace(/[\\/][^\\/]+$/,'')
+    const _baseOf=p=>p.split(/[\\/]/).pop()
+    const _samePath=(a,b)=>a.toLowerCase()===b.toLowerCase()   // Windows は大文字小文字を区別しない
+    function _dropDestFor(target){
+      const folder=target.closest?.('[data-folder-path]')
+      if(folder) return folder.dataset.folderPath
+      const video=target.closest?.('[data-video-path]')
+      if(video) return _dirOf(video.dataset.videoPath)
+      return fileState.root
+    }
+    function _canDropTo(dest,item=_dragItem){
+      if(!item||!dest||!fileState.root||fileState.searchQuery) return false
+      const {path,isDir}=item
+      if(_samePath(_dirOf(path),dest)) return false                // 元と同じ場所
+      if(isDir){
+        const d=dest.toLowerCase(), p=path.toLowerCase()
+        if(d===p||d.startsWith(p+'\\')||d.startsWith(p+'/')) return false  // 自分自身・その中
+      }
+      return true
+    }
+    function _clearDropTarget(){
+      fileTreeEl.classList.remove('drop-target')
+      fileTreeEl.querySelectorAll('.file-row.drop-target').forEach(el=>el.classList.remove('drop-target'))
+    }
+    function _markDropTarget(dest){
+      _clearDropTarget()
+      if(_samePath(dest,fileState.root)){ fileTreeEl.classList.add('drop-target'); return }
+      for(const el of fileTreeEl.querySelectorAll('[data-folder-path]'))
+        if(_samePath(el.dataset.folderPath,dest)){ el.classList.add('drop-target'); break }
+    }
+    fileTreeEl.addEventListener('dragstart',e=>{
+      const row=e.target.closest?.('[data-video-path],[data-folder-path]')
+      if(!row||fileState.editingPath!==null||fileState.searchQuery){ e.preventDefault(); return }
+      _dragItem={path:row.dataset.videoPath||row.dataset.folderPath,isDir:!!row.dataset.folderPath}
+      e.dataTransfer.effectAllowed='move'
+      e.dataTransfer.setData('text/plain',_baseOf(_dragItem.path))
+      row.classList.add('dragging')
+    })
+    fileTreeEl.addEventListener('dragover',e=>{
+      if(!_dragItem) return
+      const dest=_dropDestFor(e.target)
+      if(!_canDropTo(dest)){ _clearDropTarget(); e.dataTransfer.dropEffect='none'; return }
+      e.preventDefault()
+      e.stopPropagation()
+      e.dataTransfer.dropEffect='move'
+      _markDropTarget(dest)
+    })
+    fileTreeEl.addEventListener('dragleave',e=>{
+      if(!fileTreeEl.contains(e.relatedTarget)) _clearDropTarget()
+    })
+    fileTreeEl.addEventListener('dragend',()=>{
+      _dragItem=null
+      _clearDropTarget()
+      fileTreeEl.querySelectorAll('.file-row.dragging').forEach(el=>el.classList.remove('dragging'))
+    })
+    fileTreeEl.addEventListener('drop',async e=>{
+      if(!_dragItem) return
+      e.preventDefault()
+      e.stopPropagation()
+      const item=_dragItem
+      const dest=_dropDestFor(e.target)
+      _dragItem=null
+      _clearDropTarget()
+      fileTreeEl.querySelectorAll('.file-row.dragging').forEach(el=>el.classList.remove('dragging'))
+      if(!_canDropTo(dest,item)) return
+      await moveFileEntry(item.path,item.isDir,dest)
+    })
+
+    async function moveFileEntry(p,isDir,destDir){
+      const name=_baseOf(p)
+      const destName=_samePath(destDir,fileState.root)?`${_baseOf(destDir)}（ルートフォルダ）`:_baseOf(destDir)
+      const msg=isDir
+        ?`フォルダ「${name}」を「${destName}」に移動しますか？\n（中身もすべて移動されます）`
+        :`「${name}」を「${destName}」に移動しますか？\n（分析キャッシュ・字幕・スクリーンショット・レポートも一緒に移動します）`
+      if(!confirm(msg)) return
+      fileState.menuPath=null
+      // 開いている動画（またはそれを含むフォルダ）はロック解除のため先に閉じ、移動後に新しい場所で開き直す
+      const current=state.videoPath
+      const wasCurrent=isCurrentOrContainsCurrent(p,isDir)
+      if(wasCurrent) closeCurrentVideo()
+      let reopen=null
+      try{
+        const res=await fetch(`${API}/file/move`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({path:p,dest_dir:destDir,root:fileState.root})})
+        const body=await res.json().catch(()=>null)
+        if(!res.ok) throw new Error(body?.detail||`HTTP ${res.status}`)
+        if(body.warnings?.length) updateGlobalStatus('app','error',`一部を移動できませんでした: ${body.warnings.join(' / ')}`)
+        else updateGlobalStatus('app','done',`「${name}」を「${destName}」に移動しました`)
+        if(wasCurrent) reopen=isDir?body.path+current.slice(p.length):body.path
+      }catch(err){
+        alert(`移動に失敗しました: ${err.message||err}`)
+        if(wasCurrent) reopen=current   // 動いていないので元の場所で開き直す
+      }
+      await afterFsChange(p,isDir)
+      if(fileState.children.has(destDir)) await loadFolderChildren(destDir)
+      if(reopen) await openVideoFromPath(reopen)
     }
 
     // サイドバー幅のドラッグリサイズ

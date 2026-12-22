@@ -635,6 +635,12 @@ class FileRenameRequest(BaseModel):
     new_name: str  # 動画は拡張子込み/なしどちらでも可（なしなら元の拡張子を維持）
 
 
+class FileMoveRequest(BaseModel):
+    path: str      # 移動する動画 / フォルダ
+    dest_dir: str  # 移動先のフォルダ
+    root: str = "" # ファイル一覧のルートフォルダ（指定時は移動元・移動先ともこの配下に限る）
+
+
 def _cache_dir(video_path: str) -> Path:
     p = Path(video_path)
     return p.parent / (p.stem + ".cache")
@@ -2434,6 +2440,66 @@ def folder_search(req: FolderSearchRequest):
 
 
 _INVALID_NAME_CHARS = set('\\/:*?"<>|')
+
+
+def _video_sidecars(video: Path) -> list[Path]:
+    """動画と一緒に動かすサイドカー（存在するものだけ）。"""
+    stem, parent = video.stem, video.parent
+    candidates = [
+        parent / f"{stem}.cache",
+        parent / f"{stem}_screenshot",
+        parent / f"{stem}_report",
+        *(parent / f"{stem}.{suffix}.srt" for suffix in ("original", "corrected", "japanese")),  # 旧・横置き
+    ]
+    return [c for c in candidates if c.exists()]
+
+
+@app.post("/file/move")
+def file_move(req: FileMoveRequest):
+    """動画/フォルダを別のフォルダへ移動する（名前は変えない）。動画はサイドカーも一緒に移動する。
+
+    同じドライブ内の移動（リネーム）だけを行い、コピーはしない。移動先に同名（動画はサイドカーも含む）が
+    あれば何も動かさず 409。動画本体を先に移動するので、再生ロック等で失敗してもサイドカーは無傷。
+    """
+    src = Path(req.path)
+    dest_dir = Path(req.dest_dir)
+    if not src.is_absolute() or not src.exists():
+        raise HTTPException(404, "ファイルが見つかりません")
+    if not dest_dir.is_absolute() or not dest_dir.is_dir():
+        raise HTTPException(404, "移動先のフォルダが見つかりません")
+    src_r, dest_r = src.resolve(), dest_dir.resolve()
+    dest_parts: tuple[str, ...] = (dest_dir.name,)
+    if req.root:
+        root_r = Path(req.root).resolve()
+        if not src_r.is_relative_to(root_r) or src_r == root_r or not dest_r.is_relative_to(root_r):
+            raise HTTPException(400, "ルートフォルダの外へは移動できません")
+        dest_parts = dest_r.relative_to(root_r).parts
+    if src_r.parent == dest_r:
+        raise HTTPException(400, "すでにこのフォルダにあります")
+    is_dir = src.is_dir()
+    if is_dir and (dest_r == src_r or dest_r.is_relative_to(src_r)):
+        raise HTTPException(400, "フォルダを自分自身の中へは移動できません")
+    if any(_is_managed_dir(part) for part in dest_parts):
+        raise HTTPException(400, "分析キャッシュなどの管理フォルダへは移動できません")
+
+    sidecars = [] if is_dir else _video_sidecars(src)
+    for item in [src, *sidecars]:
+        if (dest_dir / item.name).exists():
+            raise HTTPException(409, f"移動先に同じ名前があります: {item.name}")
+
+    target = dest_dir / src.name
+    try:
+        src.rename(target)
+    except OSError as e:
+        raise HTTPException(500, f"移動に失敗しました: {e}")
+
+    warnings: list[str] = []
+    for item in sidecars:
+        try:
+            item.rename(dest_dir / item.name)
+        except OSError as e:
+            warnings.append(f"{item.name}: {e}")
+    return {"path": str(target), "warnings": warnings}
 
 
 @app.post("/file/rename")
