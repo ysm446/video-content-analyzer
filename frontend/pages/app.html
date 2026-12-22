@@ -422,6 +422,7 @@
     .spec-grid{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px}
     .spec-item{display:inline-flex;align-items:center;gap:5px;font-size:11px;padding:3px 9px;border-radius:6px;border:1px solid rgba(255,255,255,.06);background:rgba(255,255,255,.03);white-space:nowrap}
     .spec-label{color:var(--text-dim)}
+    .spec-sub-label{font-size:11px;color:var(--text-dim);margin-top:10px}
     .spec-value{color:var(--text);font-variant-numeric:tabular-nums}
     .pane-tab{border:none;background:none;color:var(--text-dim);font-size:12px;text-transform:uppercase;letter-spacing:.06em;padding:6px 10px;border-radius:6px;cursor:pointer}
     .pane-tab:hover{color:var(--text);background:var(--surface2)}
@@ -629,6 +630,8 @@
                   </button>
                   <div class="analysis-section-body" id="specSectionBody">
                     <div class="spec-grid" id="specGrid"></div>
+                    <div class="spec-sub-label" id="provLabel" hidden>使用モデル</div>
+                    <div class="spec-grid" id="provGrid"></div>
                   </div>
                 </section>
                 <section class="analysis-section">
@@ -1411,6 +1414,7 @@
     function setCurrentVideo(path){
       state.videoPath = path
       state.thumbVersion = Date.now()  // サムネール URL のキャッシュキー（再生成時に更新）
+      state.provenance = {}            // 使用モデルの記録は動画ごと（キャッシュ読み込みで埋まる）
       clearChatHistoryDom()  // チャット履歴は動画ごと（別動画の文脈を混ぜない）。表示も一緒に消す
       state.qaSuggestions = null
       const name = path ? (path.split(/[\\/]/).pop() || '').replace(/\.[^.]+$/, '') : '動画未選択'
@@ -1731,6 +1735,8 @@
     }
 
     function clearAnalysisDetail(){
+      document.getElementById('provGrid').innerHTML = ''
+      document.getElementById('provLabel').hidden = true
       document.getElementById('analysisDetail').style.display = 'none'
       document.getElementById('detailAnalysis').style.display = 'block'
       document.getElementById('analysisEmpty').style.display = 'flex'
@@ -1810,6 +1816,7 @@
 
     function renderAnalysisDetail(result){
       if(!result) return
+      renderProvenance()   // 分析の記録（meta.analysis）と provenance を反映
       document.getElementById('analysisDetail').style.display = 'block'
       document.getElementById('detailAnalysis').style.display = 'block'
       document.getElementById('analysisEmpty').style.display = 'none'
@@ -2332,6 +2339,7 @@
           tags:Array.isArray(result?.tags)?result.tags:[],
           video_kind:result?.video_kind||getVideoKind(),
           chapter_basis:result?.chapter_basis||'visual',
+          ...(result?.analysis?{analysis:result.analysis}:{}),   // 分析に使ったモデル等（表示用）
         },
         toc,
         bookmarks:Array.isArray(state.tocData?.bookmarks)?state.tocData.bookmarks:[],
@@ -2667,6 +2675,7 @@
           const {data}=await res.json()
           if(isStaleOpen(seq)) return
           if(data.transcript) state.origTranscript=data.transcript
+          state.provenance=(data.provenance&&typeof data.provenance==='object')?data.provenance:{}
           const analysisResult={genre:data.meta?.genre, summary:data.meta?.summary, detail:data.meta?.detail||'', tags:data.meta?.tags||[], scenes:data.scenes||[]}
           renderTocDetail({...data, toc:data.toc||[], bookmarks:data.bookmarks||[]})
           renderAnalysisDetail(analysisResult)
@@ -2690,6 +2699,48 @@
         updateTocSaveButton()
         setResult('toc',true,state.tocPath)
       }catch{}
+    }
+
+    // ---------- 使用モデル（各処理に使ったモデルの記録）----------
+    // 文字起こし・補正・翻訳・レポートは data.json の provenance（サーバーが処理完了時に記録）、
+    // 動画分析は meta.analysis（チャプターと一緒に保存）から読む。記録の無い（以前の）結果は出さない
+    function fmtProvDate(iso){
+      const d=new Date(iso)
+      if(!iso||isNaN(d)) return ''
+      const p=n=>String(n).padStart(2,'0')
+      return `${d.getFullYear()}-${p(d.getMonth()+1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`
+    }
+    function renderProvenance(){
+      const grid=document.getElementById('provGrid')
+      const label=document.getElementById('provLabel')
+      const section=document.getElementById('specSection')
+      const prov=state.provenance||{}
+      const a=state.tocData?.meta?.analysis
+      const name=e=>e.model_label||e.model||''
+      const paren=parts=>{ const f=parts.filter(Boolean); return f.length?`（${f.join('・')}）`:'' }
+      const rows=[]
+      const t=prov.transcribe
+      if(t?.model) rows.push(['文字起こし',`${t.model}${t.align_model?' + WhisperX 整列':''}`,t.at])
+      if(prov.refine&&name(prov.refine)) rows.push(['補正',name(prov.refine),prov.refine.at])
+      const tr=prov.translate
+      if(tr&&name(tr)) rows.push(['翻訳',name(tr)+paren([{quality:'高品質',fast:'高速'}[tr.mode]]),tr.at])
+      if(a&&name(a)) rows.push(['動画分析',name(a)+paren([
+        {speed:'高速',balanced:'バランス',quality:'高品質'}[a.analysis_mode],
+        a.reasoning_effort?`思考 ${{low:'弱',medium:'中',high:'強',xhigh:'最強'}[a.reasoning_effort]||a.reasoning_effort}`:'',
+      ]),a.at])
+      const r=prov.report
+      if(r) rows.push(['レポート',name(r)||'LLM なし',r.at])
+      grid.innerHTML=rows.map(([k,v,at])=>`<span class="spec-item" title="${escHtml(fmtProvDate(at))}"><span class="spec-label">${escHtml(k)}</span><span class="spec-value">${escHtml(v)}</span></span>`).join('')
+      label.hidden=!rows.length
+      if(rows.length && state.videoPath){
+        section.style.display=''
+        setAnalysisSectionExpanded('spec', state.analysisExpanded.spec !== false)
+      }
+    }
+    function applyProvenance(key,entry){
+      if(!entry) return
+      state.provenance={...(state.provenance||{}),[key]:entry}
+      renderProvenance()
     }
 
     // ---------- スペック（解像度・コーデック等）----------
@@ -4063,7 +4114,7 @@
           else if(event.status==='align_warning') updateGlobalStatus('transcribe','running',`注意: ${event.message}`)
           else if(event.status==='saving_srt') setProgress('transcribe',80,`SRT 生成中 (${event.segments})`)
           else if(event.status==='canceled'){ markCanceled('transcribe'); updateProcessButtons() }
-          else if(event.status==='done'){ setProgress('transcribe',100,'完了'); state.origSrtPath=event.srt_path; state.correctedSrtPath=null; setResult('transcribe',true,state.origSrtPath); document.getElementById('translateBtn').disabled=false; updateProcessButtons(); loadSrt(state.origSrtPath,'orig').then(()=>patchCache({transcript:state.origTranscript})); refreshFileEntryForCurrent() }
+          else if(event.status==='done'){ applyProvenance('transcribe',event.provenance); setProgress('transcribe',100,'完了'); state.origSrtPath=event.srt_path; state.correctedSrtPath=null; setResult('transcribe',true,state.origSrtPath); document.getElementById('translateBtn').disabled=false; updateProcessButtons(); loadSrt(state.origSrtPath,'orig').then(()=>patchCache({transcript:state.origTranscript})); refreshFileEntryForCurrent() }
           else if(event.status==='error'){ setResult('transcribe',false,event.message); updateProcessButtons() }
         })
       }catch(e){ setResult('transcribe',false,`接続エラー: ${e.message}`); updateProcessButtons() }
@@ -4090,7 +4141,7 @@
           if(event.status==='loading_model') setProgress('refine',5,'補正モデルをロード中...')
           else if(event.status==='refining'){ const pct=event.total>0?Math.round(event.current/event.total*100):0; setProgress('refine',pct,`補正中 ${event.current}/${event.total}`) }
           else if(event.status==='canceled'){ markCanceled('refine'); updateProcessButtons() }
-          else if(event.status==='done'){ setProgress('refine',100,'完了'); state.correctedSrtPath=event.srt_path; setResult('refine',true,state.correctedSrtPath); updateProcessButtons(); loadSrt(state.correctedSrtPath,'orig').then(()=>patchCache({transcript:state.origTranscript})); refreshFileEntryForCurrent() }
+          else if(event.status==='done'){ applyProvenance('refine',event.provenance); setProgress('refine',100,'完了'); state.correctedSrtPath=event.srt_path; setResult('refine',true,state.correctedSrtPath); updateProcessButtons(); loadSrt(state.correctedSrtPath,'orig').then(()=>patchCache({transcript:state.origTranscript})); refreshFileEntryForCurrent() }
           else if(event.status==='error'){ setResult('refine',false,event.message); updateProcessButtons() }
         })
       }catch(e){ setResult('refine',false,`接続エラー: ${e.message}`); updateProcessButtons() }
@@ -4119,7 +4170,7 @@
           else if(event.status==='translate_warning') updateGlobalStatus('translate','running',`注意: ${event.message}`)
           else if(event.status==='translating'){ const pct=event.total>0?Math.round(event.current/event.total*100):0; setProgress('translate',pct,`翻訳中 ${event.current}/${event.total}`) }
           else if(event.status==='canceled'){ markCanceled('translate'); updateProcessButtons() }
-          else if(event.status==='done'){ setProgress('translate',100,'完了'); state.jpSrtPath=event.srt_path; setResult('translate',true,state.jpSrtPath); updateProcessButtons(); loadSrt(state.jpSrtPath,'jp'); refreshFileEntryForCurrent() }
+          else if(event.status==='done'){ applyProvenance('translate',event.provenance); setProgress('translate',100,'完了'); state.jpSrtPath=event.srt_path; setResult('translate',true,state.jpSrtPath); updateProcessButtons(); loadSrt(state.jpSrtPath,'jp'); refreshFileEntryForCurrent() }
           else if(event.status==='error'){ setResult('translate',false,event.message); updateProcessButtons() }
         })
       }catch(e){ setResult('translate',false,`接続エラー: ${e.message}`); updateProcessButtons() }
@@ -4349,6 +4400,7 @@
           else if(event.status==='writing') setProgress('report',96,'Markdown / HTML を書き出し中...')
           else if(event.status==='done'){
             reportPath=event.html_path||event.report_path
+            applyProvenance('report',event.provenance)
             setResult('report',true,`レポート生成完了: 章 ${event.chapters} / 画像 ${event.images} 枚 → ${reportPath}`)
           }
           else if(event.status==='canceled'){ markCanceled('report') }

@@ -641,6 +641,47 @@ class FileMoveRequest(BaseModel):
     root: str = "" # ファイル一覧のルートフォルダ（指定時は移動元・移動先ともこの配下に限る）
 
 
+def _model_label(model_id: str | None) -> str:
+    """モデル ID から表示名（モデル管理ポップアップと同じラベル）を引く。見つからなければファイル名。"""
+    if not model_id:
+        return ""
+    for m in scan_translator_models():
+        if m.get("id") == model_id:
+            return str(m.get("label") or model_id)
+    return re.split(r"[\\/]", str(model_id))[-1]
+
+
+def _record_provenance(cache_dir: Path, key: str, info: dict) -> dict:
+    """処理に使ったモデル等を data.json の `provenance[key]` に記録し、記録した内容を返す。
+
+    記録はおまけなので、失敗しても処理本体は失敗させない。
+    """
+    entry = {**info, "at": datetime.now().astimezone().isoformat(timespec="seconds")}
+    try:
+        cache_dir.mkdir(exist_ok=True)
+        data_file = cache_dir / "data.json"
+        data: dict = {}
+        if data_file.exists():
+            try:
+                data = json.loads(data_file.read_text(encoding="utf-8"))
+            except Exception:
+                data = {}
+        prov = data.get("provenance")
+        if not isinstance(prov, dict):
+            prov = {}
+        prov[key] = entry
+        data["provenance"] = prov
+        data_file.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception as e:
+        print(f"[Provenance] 記録に失敗 ({key}): {e}")
+    return entry
+
+
+def _srt_cache_dir(srt_path: Path) -> Path | None:
+    """SRT が `{動画名}.cache/` の中にあればそのフォルダを返す（横置き・外部の SRT は記録先が無いので None）。"""
+    return srt_path.parent if srt_path.parent.name.endswith(".cache") else None
+
+
 def _cache_dir(video_path: str) -> Path:
     p = Path(video_path)
     return p.parent / (p.stem + ".cache")
@@ -1120,6 +1161,9 @@ async def transcribe(req: TranscribeRequest):
         loop = asyncio.get_event_loop()
         cancel.clear_cancel()
 
+        used_whisper_model = asr.model_id  # 記録用（処理中に設定を変えられても開始時のものを残す）
+        align_used = None                   # 整列に成功したときだけ wav2vec2 モデル名が入る
+
         # ASR モデルが未ロードならロード（使用後は解放するため毎回必要になることがある）
         if asr.model is None:
             yield sse({"status": "loading_model"})
@@ -1178,6 +1222,7 @@ async def transcribe(req: TranscribeRequest):
                             last_emit = now
                             yield sse({"status": "aligning", "current": i + 1, "total": total})
                     segments = aligned
+                    align_used = align_model
                     if warned:
                         yield sse({
                             "status": "align_warning",
@@ -1200,7 +1245,12 @@ async def transcribe(req: TranscribeRequest):
         out_path = make_output_path(str(video_path), "original")
         await loop.run_in_executor(None, save_srt, segments_to_srt(segments), out_path)
 
-        yield sse({"status": "done", "srt_path": out_path, "segments": len(segments)})
+        prov = _record_provenance(_cache_dir(str(video_path)), "transcribe", {
+            "model": used_whisper_model,
+            "engine": asr_engine,
+            "align_model": align_used,
+        })
+        yield sse({"status": "done", "srt_path": out_path, "segments": len(segments), "provenance": prov})
 
     return sse_response(stream())
 
@@ -1291,6 +1341,7 @@ async def translate(req: TranslateRequest):
         loop = asyncio.get_event_loop()
         cancel.clear_cancel()
         translated = []
+        used_model = translator.model_id  # 記録用
 
         # Translator が未ロードならロード（翻訳終了後に必ずアンロード）
         if not translator.loaded:
@@ -1420,7 +1471,12 @@ async def translate(req: TranslateRequest):
         out_path = str(srt_path.parent / out_name)
 
         await loop.run_in_executor(None, save_srt, segments_to_srt(translated), out_path)
-        yield sse({"status": "done", "srt_path": out_path, "total": total})
+        done: dict = {"status": "done", "srt_path": out_path, "total": total}
+        if cache_dir := _srt_cache_dir(Path(out_path)):
+            done["provenance"] = _record_provenance(cache_dir, "translate", {
+                "model": used_model, "model_label": _model_label(used_model), "mode": req.mode,
+            })
+        yield sse(done)
 
     return sse_response(stream())
 
@@ -1450,6 +1506,7 @@ async def refine(req: TranslateRequest):
         loop = asyncio.get_event_loop()
         cancel.clear_cancel()
         refined = []
+        used_model = translator.model_id  # 記録用
 
         # Translator が未ロードならロード（補正終了後に必ずアンロード）
         if not translator.loaded:
@@ -1500,7 +1557,12 @@ async def refine(req: TranslateRequest):
         out_path = str(srt_path.parent / out_name)
 
         await loop.run_in_executor(None, save_srt, segments_to_srt(refined), out_path)
-        yield sse({"status": "done", "srt_path": out_path, "total": total})
+        done: dict = {"status": "done", "srt_path": out_path, "total": total}
+        if cache_dir := _srt_cache_dir(Path(out_path)):
+            done["provenance"] = _record_provenance(cache_dir, "refine", {
+                "model": used_model, "model_label": _model_label(used_model),
+            })
+        yield sse(done)
 
     return sse_response(stream())
 
@@ -1755,6 +1817,15 @@ async def review_analyze(req: ReviewRequest):
                 "tags": coarse_result.get("tags", []),
                 "video_kind": kind.id,
                 "chapter_basis": chapter_basis,
+                # 分析に使ったモデル等。フロントが meta.analysis としてチャプターと一緒に保存する
+                "analysis": {
+                    "model": video_reviewer.model_id,
+                    "model_label": _model_label(video_reviewer.model_id),
+                    "analysis_mode": req.analysis_mode,
+                    "frame_mode": req.frame_mode,
+                    "reasoning_effort": reasoning_effort if video_reviewer.reasoning_effort_supported() else None,
+                    "at": datetime.now().astimezone().isoformat(timespec="seconds"),
+                },
                 "scenes": [
                     {
                         "timestamp": e.get("timestamp", "0:00"),
@@ -1979,6 +2050,14 @@ def cache_save(req: CacheSaveRequest):
     data = dict(req.data)
     data["video"] = Path(req.video_path).name
     data["saved_at"] = datetime.now().astimezone().isoformat(timespec="seconds")
+    # provenance（処理に使ったモデルの記録）はサーバーが書く。フロントの保存は丸ごと上書きなので、
+    # ディスク上の記録を引き継ぐ（フロントが持っている古い写しでは上書きしない）
+    try:
+        existing = json.loads((cache / "data.json").read_text(encoding="utf-8"))
+        if isinstance(existing.get("provenance"), dict):
+            data["provenance"] = existing["provenance"]
+    except Exception:
+        pass
     try:
         (cache / "data.json").write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
     except Exception as e:
@@ -2165,7 +2244,12 @@ async def report_generate(req: ReportGenerateRequest):
                     detected=detected,
                     layout=req.layout,
                 )
-                q.put({"status": "done", **result})
+                prov = _record_provenance(_cache_dir(str(video_path)), "report", {
+                    "model": reviewer.model_id if reviewer else None,
+                    "model_label": _model_label(reviewer.model_id) if reviewer else "",
+                    "layout": req.layout,
+                })
+                q.put({"status": "done", **result, "provenance": prov})
             except cancel.CanceledError:
                 q.put({"status": "canceled"})
             except Exception as e:

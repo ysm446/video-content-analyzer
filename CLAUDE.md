@@ -306,7 +306,12 @@ asyncio.run_in_executor(None, ...) でブロッキング推論を非同期化
     "detail": "内容のまとめ（概要より詳しい複数文／箇条書き）",
     "tags": ["タグ1", "タグ2"],
     "video_kind": "presentation",
-    "chapter_basis": "topic"
+    "chapter_basis": "topic",
+    "analysis": {
+      "model": "gguf:.../model.gguf", "model_label": "表示名",
+      "analysis_mode": "speed", "frame_mode": "uniform",
+      "reasoning_effort": null, "at": "2026-12-23T05:36:36+09:00"
+    }
   },
   "scenes": [
     {
@@ -320,6 +325,12 @@ asyncio.run_in_executor(None, ...) でブロッキング推論を非同期化
     }
   ],
   "toc": [...],
+  "provenance": {
+    "transcribe": {"model": "large-v3-turbo", "engine": "whisperx", "align_model": null, "at": "..."},
+    "refine":     {"model": "gguf:...", "model_label": "表示名", "at": "..."},
+    "translate":  {"model": "gguf:...", "model_label": "表示名", "mode": "quality", "at": "..."},
+    "report":     {"model": "gguf:...", "model_label": "表示名", "layout": "both", "at": "..."}
+  },
   "bookmarks": [
     {
       "id": "bm_xxxxxxxx",
@@ -336,6 +347,16 @@ asyncio.run_in_executor(None, ...) でブロッキング推論を非同期化
 - `source`: `"auto"`（分析生成）または `"manual"`（手動追加）
 - `bookmarks`: ユーザーが再生位置に打つしおり。チャプターと別レイヤーで、再分析でも
   保持される。編集・削除のたびに `/cache/patch` で bookmarks キーのみ即時保存
+- `provenance`: 各処理に使ったモデルの記録。**サーバーが処理完了時に書く**（`_record_provenance`）。
+  文字起こし・補正・翻訳・レポートが対象で、SSE の `done` にも同じ内容を `provenance` として載せる。
+  `/cache/save` は丸ごと上書きだが、ディスク上の `provenance` は引き継ぐ（フロントの写しでは上書きしない）。
+  補正・翻訳は SRT が `{動画名}.cache/` 内にあるときだけ記録する（横置き・外部の SRT は記録先が無い）。
+  `provenance` だけの data.json は分析済み扱いにならない
+- `meta.analysis`: 動画分析に使ったモデル等。`/review/analyze` の結果 `result.analysis` をフロントが
+  meta に入れてチャプターと一緒に保存する（分析結果は下書き→保存方式のため provenance とは別経路）。
+  `reasoning_effort` は思考の強さを指定できるモデルのときだけ入る
+- 表示: 詳細エリアの「スペック」セクション内に「使用モデル」としてチップで並べる（チップの title に日時）。
+  記録の無い以前の結果は表示しない
 - キャッシュが存在しない場合は旧形式の `.toc.json` にフォールバック
 
 ## SSE イベント仕様
@@ -375,7 +396,7 @@ analyze_warning   → {pass, message}（トークン上限打ち切り・コン�
                      フレーム間引き/解像度削減・画像処理エラーの縮小リトライを通知）
 refine_warning    → {message, current, total, range}（refine 失敗時、coarse 結果で継続）
 canceled          → ユーザーが POST /cancel で中断したとき
-done              → {result: {summary, detail, scenes, tags, genre, video_kind, chapter_basis}, meta}
+done              → {result: {summary, detail, scenes, tags, genre, video_kind, chapter_basis, analysis}, meta}
 error             → {message}
 ```
 ※ transcript はフロントエンドがリクエストで送る（analyze 内で ASR は行わない）

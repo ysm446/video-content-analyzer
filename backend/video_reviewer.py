@@ -1246,6 +1246,10 @@ class VideoReviewer:
         result["_analysis_meta"] = gen_meta
         return result
 
+    def reasoning_effort_supported(self) -> bool:
+        """ロード中のモデルが思考の強さ（reasoning_effort）の指定に対応しているか。"""
+        return _vision_server.supports_reasoning_effort()
+
     def text_infer(self, system: str, prompt: str, max_new_tokens: int = 1024, response_format: dict | None = None) -> tuple[str, dict]:
         """フレーム無しのテキストのみ推論（アウトライン生成等）。(テキスト, 生成メタ) を返す。"""
         self._ensure_loaded()
