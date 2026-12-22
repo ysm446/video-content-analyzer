@@ -262,6 +262,15 @@ UI を変更するときは、実装前に該当セクションを読み、実�
 - 左からアイコン → サムネール → テキスト（2行まで） → バッジ → `…` の順を守る
 - サムネールは `radius:4px`、地は `#000`、`object-fit` は一覧で `cover` / 詳細で `contain`
 
+### ランタイムのバージョン一覧（`.runtime-ver-list`）
+- 設定 → ランタイム の llama.cpp で、インストール済みバージョンを 1 行ずつ並べる
+- 行は `radius:6px`・`padding:4px 8px`・12px、ホバーで `surface2`。左から名前（1行で省略・`title` に全文）→
+  サイズ（11px・`--text-dim`）→ 操作
+- 使用中の行は `.badge.badge-success`「使用中」だけ。それ以外の行は `.btn-ghost`「使用」と
+  破壊的操作の「削除」（`.runtime-ver-del`: 透明地＋`--error-tint-border` 枠＋`--error` 文字、
+  ホバーで `--error-tint-bg`。`.status-stop-btn` と同じティント形式）。行内ボタンは 11px・`padding:2px 10px`
+- 削除は確認ダイアログを必ず挟む
+
 ### メニュー（ドロップダウン／コンテキスト）
 - 枠 `surface` ＋ `border` ＋ `radius:8px` ＋ `padding:6px` ＋ メニュー影
 - 項目は `padding:7px 10px` / 12px / `radius:6px`、ホバーで `surface2`

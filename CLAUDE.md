@@ -249,12 +249,21 @@ asyncio.run_in_executor(None, ...) でブロッキング推論を非同期化
 
 ### ランタイム
 - `GET  /runtime/status` — llama-cpp / Whisper モデル / ffmpeg のインストール状態
-  （llama はインストール済みバージョン一覧、whisper は選択可能モデル一覧を含む）。
+  （llama はインストール済みバージョン一覧 `versions` とフォルダサイズ `version_sizes`、whisper は選択可能モデル一覧を含む）。
   `models_dir` に GGUF モデルフォルダの状態（パス・既定かどうか・検出数）も含む
 - `GET  /runtime/llama/builds` — llama.cpp 最新リリースの Windows ビルド一覧。
-  NVIDIA ドライバの対応 CUDA バージョン（nvidia-smi）以下で最大の CUDA ビルドに推奨フラグ
+  NVIDIA ドライバの対応 CUDA バージョン（nvidia-smi）以下で最大の CUDA ビルドに推奨フラグ。
+  `releases/latest` は安定版（vX.Y.Z。アセットは `nightly-tag.txt` のみ）を指すので、そこに書かれた
+  bNNNN ビルドのリリースをたどる（`tag` がビルド、`stable_tag` が安定版名）。リリース情報は 10 分
+  メモリキャッシュ（`?refresh=1` で取り直し）。`update` に使用中バージョンとの比較結果
+  （`available` / `current_build` / `latest_build` / 更新先の `asset`・`variant`・`version` /
+  更新先がインストール済みかの `installed`）を含む。更新先は「同じ variant → 同じメジャーの
+  CUDA で最大 → 推奨」の順で決める
 - `POST /runtime/llama/select` — 使用する llama-server バージョンの切り替え
   （settings.json の `llama_version`。`LLAMA_CPP_DIR` 環境変数が最優先）
+- `POST /runtime/llama/delete` — インストール済みの llama-server バージョンを削除（`{version}`。
+  フォルダごと完全削除。使用中のバージョン・未インストール名は 400、llama-server が動作中で
+  フォルダを掴んでいるときは 409。先にフォルダをリネームしてから消すので中途半端に残らない）
 - `POST /runtime/whisper/select` — 使用する Whisper モデルの切り替え
   （settings.json の `whisper_model`。次回の文字起こしから反映）
 - `POST /runtime/asr/engine` — 文字起こしエンジンの切り替え
@@ -267,9 +276,10 @@ asyncio.run_in_executor(None, ...) でブロッキング推論を非同期化
   （`{path}`。空文字で既定の `models/` に戻す。存在しないフォルダは 400。
   settings.json の `models_dir`。変更後、選択中モデルが新フォルダに無ければ
   アンロードして先頭のモデルに戻す。現在値は `/runtime/status` の `models_dir`）
-- `POST /runtime/install` — `{component, asset?, model?}` をダウンロード・インストール
+- `POST /runtime/install` — `{component, asset?, model?, activate?}` をダウンロード・インストール
   （SSE: resolving / downloading / extracting / canceled / done / error）。
-  llama-cpp は asset でビルドを指定（省略時は推奨ビルド）、whisper は model でモデルを指定、
+  llama-cpp は asset でビルドを指定（省略時は推奨ビルド）。`activate: true` なら入れたビルドを
+  使用バージョン（`llama_version`）にする（更新用。旧バージョンは残す）。whisper は model でモデルを指定、
   ffmpeg は BtbN ビルド固定
 
 ## キャッシュデータ形式（`{動画名}.cache/data.json`）
@@ -454,7 +464,7 @@ video.mp4
 | ファイル一覧パネル | 画面左端のサイドバー。ルートフォルダ（`root_folder`）配下の動画を実階層ツリーで表示（フォルダ展開時に `/folder/list` で遅延読み込み）。各行に分析済み・字幕バッジと分析サムネール。検索ボックス入力で `/folder/search` による配下フラット表示。行クリックで動画を開き、再生中はハイライト。`*.cache/` 等の管理フォルダは表示しない。右端をドラッグで幅調整（`file_panel_width` 永続化・ダブルクリックで既定幅）。ルートフォルダ選択はスプリットボタンで、右端キャレットから最近開いたフォルダ履歴（ui-settings の `root_folder_history`・最大10件）をプルダウン選択できる。各行の「…」ボタンまたは行の右クリックで開くメニューから場所を開く（エクスプローラーで選択表示・IPC `fs:showItemInFolder`）、名前の変更（インライン編集・Enter 確定 / Esc キャンセル）、ごみ箱への移動。開いている動画をリネーム・削除するときはロック解除のため先に閉じてから実行し、リネーム後は新パスで自動再オープン |
 | 動画の種類 | 設定 → 動画分析 → 解析 の先頭。auto / プレゼン・講演・解説 / 対談・インタビュー・配信 / チュートリアル・画面操作 / 映像作品・Vlog・スポーツ。話題主導の種類は字幕の話題の切れ目で章を分け、章名も話題名になる（字幕が必要）。レポートは「レポート用に字幕から章立てを作り直す」で同じ仕組みを使う |
 | 設定ポップアップ | 左に項目ナビ（動画分析 / 字幕 / プレイヤー / プロンプト / ランタイム / 情報）、右にパラメータの2カラム構成。背景は暗転＋ぼかし（backdrop-filter）。Esc / 背景クリックで閉じる |
-| ランタイム設定 | 先頭に「モデルフォルダ」（GGUF の置き場所。パスと検出数を表示し、フォルダ選択／既定に戻すで切り替え）。llama-cpp はビルド一覧（CUDA/CPU/Vulkan 等・推奨マーク付き）から選んでインストールし、使用バージョンをプルダウンで切り替え。Whisper は tiny〜large-v3-turbo から選んでインストール・使用モデルを切り替え（未インストールのモデルは適用時に自動ダウンロード）。文字起こしエンジン（faster-whisper 単体 / + WhisperX 整列）もここで切り替え（整列モデルは初回文字起こし時に自動ダウンロード）。進捗は行内表示、ステータスバーの中止ボタンで中断可（Whisper を除く） |
+| ランタイム設定 | 先頭に「モデルフォルダ」（GGUF の置き場所。パスと検出数を表示し、フォルダ選択／既定に戻すで切り替え）。llama-cpp はビルド一覧（CUDA/CPU/Vulkan 等・推奨マーク付き）から選んでインストールする。インストール済みバージョンは一覧（名前・サイズ）で表示し、行ごとの「使用」で切り替え、「削除」でフォルダごと削除できる（使用中の行は「使用中」バッジのみ）。「更新を確認」で最新の安定版と比べ、新しければ「更新」で同じ種類のビルドを入れて使用バージョンにする（旧バージョンは残るので一覧から戻せる・不要なら削除する。ロード中のモデルはロードし直すと新バージョンで動く）。Whisper は tiny〜large-v3-turbo から選んでインストール・使用モデルを切り替え（未インストールのモデルは適用時に自動ダウンロード）。文字起こしエンジン（faster-whisper 単体 / + WhisperX 整列）もここで切り替え（整列モデルは初回文字起こし時に自動ダウンロード）。進捗は行内表示、ステータスバーの中止ボタンで中断可（Whisper を除く） |
 | モデル管理ポップアップ | VL モデルと翻訳モデルの選択・ロード・アンロード。リストの項目をクリックすると即ロード（ロードボタンは廃止。フッターはアンロードのみ）。最近使ったモデル（settings.json の `model_history`・新しい順・最大8件。`GET /review/models` の `recent`）を「最近使ったモデル」グループとして先頭に表示し、残りは「その他」に並べる |
 | ステータスログ | 文字起こし・字幕生成・動画分析の状態を1行ずつ表示 |
 | 中止ボタン | ステータスバー右側。実行中のみ表示。`POST /cancel` で `backend/cancel.py` のフラグを立て、推論ループ（ASR セグメント走査・llama.cpp ストリーム読取）が安全に停止してから unload する。停止すると SSE で `{status:'canceled'}` が届き各ハンドラが `markCanceled`。fetch の abort は使わない（推論中 unload 事故を避けるため） |

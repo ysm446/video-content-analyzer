@@ -1,6 +1,7 @@
 """外部ランタイム（llama-cpp / Whisper モデル / ffmpeg）の状態確認とインストール。
 
-- llama-cpp: GitHub の ggml-org/llama.cpp 最新リリースから Windows ビルドを取得して
+- llama-cpp: GitHub の ggml-org/llama.cpp 最新リリース（安定版 vX.Y.Z が指す bNNNN ビルド）から
+  Windows ビルドを取得して
   runtime/llama-server/<バージョン名>/ に展開する。CUDA が使える環境では CUDA ビルド
   （＋cudart 同梱 zip）、なければ CPU ビルドを選ぶ。
 - Whisper: faster-whisper のモデル重みを models/（HF キャッシュ形式）へ事前ダウンロード。
@@ -15,6 +16,7 @@ import re
 import json
 import shutil
 import subprocess
+import time
 import zipfile
 from pathlib import Path
 from urllib import error, request
@@ -51,6 +53,9 @@ ASR_ENGINE_CHOICES = [
 
 _UA_HEADERS = {"User-Agent": "video-content-analyzer"}
 LLAMA_LATEST_RELEASE_API = "https://api.github.com/repos/ggml-org/llama.cpp/releases/latest"
+LLAMA_TAG_RELEASE_API = "https://api.github.com/repos/ggml-org/llama.cpp/releases/tags/{tag}"
+# 安定版リリース（vX.Y.Z）に付く、バイナリを持つビルド（bNNNN）のタグ名を書いたアセット
+LLAMA_BUILD_POINTER_ASSET = "nightly-tag.txt"
 # BtbN ビルドはアセット名が固定なので latest/download の別名 URL がそのまま使える
 FFMPEG_DOWNLOAD_URL = "https://github.com/BtbN/FFmpeg-Builds/releases/latest/download/ffmpeg-master-latest-win64-gpl.zip"
 
@@ -82,8 +87,48 @@ def installed_llama_versions() -> list[str]:
         return []
     return sorted(
         child.name for child in LLAMA_SERVER_DIR.iterdir()
-        if child.is_dir() and _has_llama_exe(child)
+        if child.is_dir() and not child.name.startswith(".") and _has_llama_exe(child)
     )
+
+
+def _dir_size(path: Path) -> int:
+    total = 0
+    for root, _dirs, files in os.walk(path):
+        for name in files:
+            try:
+                total += os.path.getsize(os.path.join(root, name))
+            except OSError:
+                pass
+    return total
+
+
+def delete_llama_version(version: str) -> None:
+    """インストール済みの llama-server バージョン（フォルダ）を完全に削除する。
+
+    使用中のバージョンは消せない（ValueError）。llama-server が起動中で実行ファイルを
+    掴んでいるフォルダは、先にフォルダごとリネームを試して失敗させる（PermissionError）。
+    こうすると「一部のファイルだけ消えた壊れたフォルダ」が残らない。
+    """
+    if version not in installed_llama_versions():
+        raise ValueError(f"インストールされていないバージョンです: {version}")
+    active = resolve_active_llama_dir()
+    if active is not None and active.name == version and active.parent == LLAMA_SERVER_DIR:
+        raise ValueError("使用中のバージョンは削除できません。先に別のバージョンへ切り替えてください")
+    target = LLAMA_SERVER_DIR / version
+    if target.resolve().parent != LLAMA_SERVER_DIR.resolve():
+        raise ValueError(f"不正なバージョン名です: {version}")
+    trash = LLAMA_SERVER_DIR / f".deleting-{version}"
+    if trash.exists():
+        shutil.rmtree(trash, ignore_errors=True)
+    try:
+        target.rename(trash)
+    except OSError as e:
+        raise PermissionError(
+            "このバージョンの llama-server が動作中のため削除できません。"
+            "モデルをアンロードしてからやり直してください"
+        ) from e
+    shutil.rmtree(trash, ignore_errors=True)
+    print(f"[Runtime] llama-cpp を削除: {version}")
 
 
 def find_llama_server_dir() -> Path | None:
@@ -195,6 +240,9 @@ def get_status(whisper_active: str | None = None, asr_engine: str | None = None)
             "path": env_dir or (str(active_llama) if active_llama else ""),
             "env_override": bool(env_dir),
             "versions": installed_llama_versions(),
+            "version_sizes": {
+                name: _dir_size(LLAMA_SERVER_DIR / name) for name in installed_llama_versions()
+            },
             "cuda": torch.cuda.is_available(),
         },
         "whisper": {
@@ -281,7 +329,49 @@ def _safe_extract_zip(zip_path: Path, dest_dir: Path) -> None:
 # ------------------------------------------------------------------ #
 
 _LLAMA_WIN_ASSET_RE = re.compile(r"^llama-b\d+-bin-win-([a-z0-9.-]+)-x64\.zip$")
+# インストール先フォルダ名（アセット名から .zip を除いたもの）→ ビルド番号・variant
+_LLAMA_VERSION_DIR_RE = re.compile(r"^llama-b(\d+)-bin-win-([a-z0-9.-]+)-x64$")
+_LLAMA_TAG_RE = re.compile(r"^b(\d+)$")
 _CUDA_VARIANT_RE = re.compile(r"^cuda-([\d.]+)$")
+
+# 最新リリース情報のメモリキャッシュ（更新確認のたびに GitHub API を叩かないため）
+_RELEASE_CACHE_TTL = 600.0
+_release_cache: tuple[float, dict] | None = None
+
+
+def _fetch_latest_release(refresh: bool = False) -> dict:
+    """llama.cpp の最新リリース情報を返す（10 分キャッシュ。refresh で取り直す）。"""
+    global _release_cache
+    now = time.monotonic()
+    if not refresh and _release_cache and now - _release_cache[0] < _RELEASE_CACHE_TTL:
+        return _release_cache[1]
+    release = _resolve_build_release(_fetch_json(LLAMA_LATEST_RELEASE_API))
+    _release_cache = (now, release)
+    return release
+
+
+def _resolve_build_release(latest: dict) -> dict:
+    """最新リリースから、Windows バイナリを持つリリースを返す。
+
+    llama.cpp は bNNNN ビルドをプレリリース扱いにし、`releases/latest` は安定版（vX.Y.Z）を
+    指すようになった。安定版のアセットは nightly-tag.txt（対応するビルドのタグ名）だけなので、
+    そのタグのリリースをたどる。たどった場合は `stable_tag` に安定版のタグ名を入れる。
+    旧方式（latest が bNNNN でバイナリを直接持つ）はそのまま返す。
+    """
+    assets = latest.get("assets") or []
+    if any(_LLAMA_WIN_ASSET_RE.match(a.get("name", "")) for a in assets):
+        return latest
+    pointer = next((a for a in assets if a.get("name") == LLAMA_BUILD_POINTER_ASSET), None)
+    if pointer is None:
+        return latest
+    req = request.Request(pointer["browser_download_url"], headers=_UA_HEADERS)
+    with request.urlopen(req, timeout=30) as resp:
+        tag = resp.read(64).decode("utf-8", "replace").strip()
+    if not _LLAMA_TAG_RE.match(tag):
+        raise RuntimeError(f"{LLAMA_BUILD_POINTER_ASSET} の内容を解釈できません: {tag!r}")
+    release = _fetch_json(LLAMA_TAG_RELEASE_API.format(tag=tag))
+    release["stable_tag"] = latest.get("tag_name") or ""
+    return release
 
 
 def _driver_cuda_version() -> tuple | None:
@@ -300,25 +390,79 @@ def _ver_tuple(s: str) -> tuple:
     return tuple(int(x) for x in s.split(".") if x.isdigit())
 
 
-def list_llama_builds(release: dict | None = None) -> dict:
+def _llama_update_info(tag: str, builds: list[dict], current: str, installed: list[str]) -> dict:
+    """使用中バージョンと最新リリースを比べ、更新先のビルドを決める。
+
+    更新先は「使用中と同じ variant」→ 無ければ「同じメジャーの CUDA ビルドで最大」
+    （リリースごとに CUDA のマイナーが変わるため）→ それも無ければ推奨ビルド。
+    フォルダ名からビルド番号を読めない（手動配置など）ときは比較できないので available=False。
+    """
+    tm = _LLAMA_TAG_RE.match(tag or "")
+    latest_build = int(tm.group(1)) if tm else None
+    cm = _LLAMA_VERSION_DIR_RE.match(current or "")
+    current_build = int(cm.group(1)) if cm else None
+    current_variant = cm.group(2) if cm else ""
+
+    target = next((b for b in builds if b["variant"] == current_variant), None)
+    if target is None:
+        cur_cuda = _CUDA_VARIANT_RE.match(current_variant)
+        if cur_cuda:
+            major = _ver_tuple(cur_cuda.group(1))[:1]
+            same_major = []
+            for b in builds:
+                bm = _CUDA_VARIANT_RE.match(b["variant"])
+                if bm and _ver_tuple(bm.group(1))[:1] == major:
+                    same_major.append((_ver_tuple(bm.group(1)), b))
+            if same_major:
+                target = max(same_major, key=lambda x: x[0])[1]
+    if target is None:
+        target = next((b for b in builds if b["recommended"]), None)
+
+    available = (
+        target is not None
+        and current_build is not None
+        and latest_build is not None
+        and latest_build > current_build
+    )
+    target_dir = target["asset"][: -len(".zip")] if target else ""
+    return {
+        "current": current or "",
+        "current_build": current_build,
+        "latest_build": latest_build,
+        "available": available,
+        "asset": target["asset"] if target else "",
+        "variant": target["variant"] if target else "",
+        "size": target["size"] if target else 0,
+        "version": target_dir,
+        # 更新先がすでにインストール済み（古い方を使用中）なら切り替えるだけで済む
+        "installed": bool(target_dir) and target_dir in installed,
+    }
+
+
+def list_llama_builds(release: dict | None = None, refresh: bool = False) -> dict:
     """llama.cpp 最新リリースの Windows x64 ビルド一覧を返す。
 
     各ビルドに variant（cuda-13.1 / cpu / vulkan 等）と、この環境への推奨フラグを付ける。
     推奨は「NVIDIA ドライバの対応 CUDA バージョン以下で最大の CUDA ビルド」
     （NVIDIA GPU が無ければ CPU ビルド）。
+    `update` に、使用中バージョンから見た更新の有無と更新先ビルドを入れる。
     """
     if release is None:
-        release = _fetch_json(LLAMA_LATEST_RELEASE_API)
+        release = _fetch_latest_release(refresh)
     assets = release.get("assets") or []
+    sizes = {a.get("name", ""): int(a.get("size") or 0) for a in assets}
     builds = []
     for a in assets:
         m = _LLAMA_WIN_ASSET_RE.match(a.get("name", ""))
         if not m:
             continue
+        # CUDA ビルドは cudart 同梱 zip も一緒に取得するので、表示サイズに含める
+        cm = _CUDA_VARIANT_RE.match(m.group(1))
+        cudart = sizes.get(f"cudart-llama-bin-win-cuda-{cm.group(1)}-x64.zip", 0) if cm else 0
         builds.append({
             "asset": a["name"],
             "variant": m.group(1),
-            "size": int(a.get("size") or 0),
+            "size": int(a.get("size") or 0) + cudart,
             "recommended": False,
         })
 
@@ -337,21 +481,27 @@ def list_llama_builds(release: dict | None = None) -> dict:
     if recommended:
         recommended["recommended"] = True
 
+    tag = release.get("tag_name") or ""
+    active = resolve_active_llama_dir()
+    # LLAMA_CPP_DIR で固定中はアプリ側で切り替えられないので更新対象にしない
+    current = active.name if active and not os.environ.get("LLAMA_CPP_DIR") else ""
     return {
-        "tag": release.get("tag_name") or "",
+        "tag": tag,
+        "stable_tag": release.get("stable_tag") or "",
         "driver_cuda": ".".join(str(x) for x in driver_cuda) if driver_cuda else "",
         "builds": builds,
+        "update": _llama_update_info(tag, builds, current, installed_llama_versions()),
     }
 
 
 def install_llama_cpp(progress_cb, asset_name: str | None = None) -> dict:
-    """llama.cpp の最新リリースからビルドをダウンロードして runtime/llama-server/ に展開する。
+    """llama.cpp の最新リリース（安定版が指すビルド）からビルドをダウンロードして runtime/llama-server/ に展開する。
 
     asset_name: インストールするアセット名（設定画面で選択）。省略時は推奨ビルド。
     CUDA ビルドの場合は対応する cudart 同梱 zip も一緒に展開する。
     """
     progress_cb({"status": "resolving", "message": "リリース情報を確認中..."})
-    release = _fetch_json(LLAMA_LATEST_RELEASE_API)
+    release = _fetch_latest_release(refresh=True)
     assets = release.get("assets") or []
 
     if asset_name:
@@ -395,7 +545,9 @@ def install_llama_cpp(progress_cb, asset_name: str | None = None) -> dict:
     if not _has_llama_exe(dest_dir):
         raise RuntimeError(f"展開後に llama-server.exe が見つかりません: {dest_dir}")
     print(f"[Runtime] llama-cpp をインストール: {dest_dir.name}")
-    return get_status()
+    status = get_status()
+    status["installed_llama_version"] = dest_dir.name  # activate 指定時に server が使用バージョンへ設定する
+    return status
 
 
 # ------------------------------------------------------------------ #

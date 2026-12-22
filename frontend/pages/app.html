@@ -363,6 +363,16 @@
     .model-apply-row{display:flex;align-items:center;gap:8px;margin-top:8px;flex-wrap:wrap}
     .status-dot{width:8px;height:8px;border-radius:50%;background:var(--text-dim)} .status-dot.loaded{background:var(--success)}
     .frame-setting{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+    /* ランタイム設定: インストール済みバージョンの一覧（行ごとに 使用 / 削除） */
+    .runtime-ver-list{display:flex;flex-direction:column;gap:2px;margin-top:6px}
+    .runtime-ver-row{display:flex;align-items:center;gap:8px;padding:4px 8px;border-radius:6px;font-size:12px}
+    .runtime-ver-row:hover{background:var(--surface2)}
+    .runtime-ver-name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+    .runtime-ver-size{font-size:11px;color:var(--text-dim);flex-shrink:0}
+    .runtime-ver-row .btn{padding:2px 10px;font-size:11px;flex-shrink:0}
+    .runtime-ver-row .badge{font-size:11px;padding:2px 10px;flex-shrink:0}
+    .runtime-ver-del{background:transparent;border:1px solid var(--error-tint-border);color:var(--error)}
+    .runtime-ver-del:hover:not(:disabled){background:var(--error-tint-bg)}
     .frame-slider{-webkit-appearance:none;appearance:none;width:220px;min-width:120px;height:20px;border-radius:99px;background:transparent;outline:none;cursor:pointer;accent-color:var(--accent)}
     .frame-slider::-webkit-slider-thumb{-webkit-appearance:none;width:12px;height:12px;border-radius:50%;background:var(--accent);cursor:pointer;margin-top:-3.5px}
     .frame-slider::-webkit-slider-runnable-track{height:5px;border-radius:99px;background:var(--surface2)}
@@ -954,6 +964,7 @@
     let _runtimeInstalling=null
     let _runtimeStatus=null
     let _llamaBuilds=null
+    let _llamaUpdateNote=''
     const RUNTIME_SEL_STYLE='background:var(--surface2);border:1px solid var(--border);color:var(--text);border-radius:6px;padding:4px 8px;font-size:12px;max-width:340px'
     function _fmtBytes(n){ if(typeof n!=='number') return ''; const mb=n/1048576; return mb>=1024?(mb/1024).toFixed(2)+' GB':mb.toFixed(1)+' MB' }
     function _runtimeRowHead(installed,name,statusText,extraNote){
@@ -999,23 +1010,51 @@
       // --- llama.cpp ---
       const lc=s.llama_cpp||{}
       const versions=lc.versions||[]
-      const versionOptions=versions.map(v=>`<option value="${escHtml(v)}"${v===lc.version?' selected':''}>${escHtml(v)}${v===lc.version?'（使用中）':''}</option>`).join('')
+      const verDisabled=lc.env_override?' disabled':''
+      const versionRows=versions.map(v=>{
+        const size=lc.version_sizes?.[v]
+        const actions=v===lc.version&&!lc.env_override
+          ?'<span class="badge badge-success">使用中</span>'
+          :`<button class="btn btn-ghost llama-ver-btn" data-llama-use="${escHtml(v)}"${verDisabled}>使用</button>
+            <button class="btn runtime-ver-del llama-ver-btn" data-llama-del="${escHtml(v)}"${verDisabled}>削除</button>`
+        return `<div class="runtime-ver-row">
+          <span class="runtime-ver-name" title="${escHtml(v)}">${escHtml(v)}</span>
+          ${size?`<span class="runtime-ver-size">${_fmtBytes(size)}</span>`:''}
+          ${actions}
+        </div>`
+      }).join('')
       const buildOptions=(_llamaBuilds?.builds||[]).map(b=>`<option value="${escHtml(b.asset)}"${b.recommended?' selected':''}>${escHtml(b.variant)}（${_fmtBytes(b.size)}）${b.recommended?' ★推奨':''}</option>`).join('')
+      // 更新: 「更新を確認」で最新リリースと比べ、新しければ同じ種類のビルドを入れて使用バージョンにする
+      const up=_llamaBuilds?.update
+      let llamaUpdateInner=''
+      if(!_llamaBuilds){
+        llamaUpdateInner=`<button class="btn btn-ghost" id="llamaUpdateCheck" style="padding:4px 12px;font-size:12px">更新を確認</button>
+          <span style="font-size:11px;color:var(--text-dim)">GitHub の最新リリースと比べます</span>`
+      }else if(up?.available){
+        llamaUpdateInner=`<span style="font-size:12px">b${up.current_build} → b${up.latest_build}（${_llamaBuilds.stable_tag?escHtml(_llamaBuilds.stable_tag)+'・':''}${escHtml(up.variant)}${up.installed?'・インストール済み':` ・ ${_fmtBytes(up.size)}`}）</span>
+          <button class="btn btn-primary" id="llamaUpdateApply" style="padding:4px 12px;font-size:12px">${up.installed?'切り替え':'更新'}</button>`
+      }else{
+        const msg=up?.current_build!=null&&up?.latest_build!=null?`最新です（b${up.current_build}）`:`バージョンを比較できません（最新: ${escHtml(_llamaBuilds.tag||'不明')}）`
+        llamaUpdateInner=`<span style="font-size:12px;color:var(--text-dim)">${msg}</span>
+          <button class="btn btn-ghost" id="llamaUpdateCheck" style="padding:4px 12px;font-size:12px">再確認</button>`
+      }
+      const llamaUpdateHtml=lc.installed&&!lc.env_override?`<div class="frame-setting" style="margin-top:6px">
+          <label style="font-size:12px">更新：</label>
+          ${llamaUpdateInner}
+        </div>
+        ${_llamaUpdateNote?`<div style="font-size:11px;color:var(--text-dim);margin-top:4px">${escHtml(_llamaUpdateNote)}</div>`:''}`:''
       const llamaHtml=`<div style="padding:10px 0;border-bottom:1px solid var(--border)">
         ${_runtimeRowHead(!!lc.installed,'llama.cpp（llama-server）',lc.installed?'インストール済み':'未インストール',lc.env_override?'LLAMA_CPP_DIR 環境変数で固定中':'')}
         <div style="font-size:11px;color:var(--text-dim);margin-top:4px">翻訳・動画分析の推論エンジン</div>
-        <div class="frame-setting" style="margin-top:8px">
-          <label style="font-size:12px">使用バージョン：</label>
-          ${versions.length?`<select id="llamaVersionSel" style="${RUNTIME_SEL_STYLE}"${lc.env_override?' disabled':''}>${versionOptions}</select>
-          <button class="btn btn-ghost" id="llamaVersionApply" style="padding:4px 12px;font-size:12px"${lc.env_override?' disabled':''}>適用</button>`
-          :'<span style="font-size:12px;color:var(--text-dim)">インストールされていません</span>'}
-        </div>
+        <div style="font-size:12px;margin-top:8px">インストール済み：${versions.length?'':'<span style="color:var(--text-dim)">ありません</span>'}</div>
+        ${versions.length?`<div class="runtime-ver-list">${versionRows}</div>`:''}
+        ${llamaUpdateHtml}
         <div class="frame-setting" style="margin-top:6px">
           <label style="font-size:12px">新規インストール：</label>
           ${_llamaBuilds
             ?`<select id="llamaBuildSel" style="${RUNTIME_SEL_STYLE}">${buildOptions}</select>
               <button class="btn btn-primary" id="llamaBuildInstall" style="padding:4px 12px;font-size:12px">インストール</button>
-              <span style="font-size:11px;color:var(--text-dim)">${escHtml(_llamaBuilds.tag||'')}${_llamaBuilds.driver_cuda?` ｜ ドライバ対応 CUDA ${escHtml(_llamaBuilds.driver_cuda)}`:''}</span>`
+              <span style="font-size:11px;color:var(--text-dim)">${escHtml(_llamaBuilds.tag||'')}${_llamaBuilds.stable_tag?`（${escHtml(_llamaBuilds.stable_tag)}）`:''}${_llamaBuilds.driver_cuda?` ｜ ドライバ対応 CUDA ${escHtml(_llamaBuilds.driver_cuda)}`:''}</span>`
             :`<button class="btn btn-ghost" id="llamaBuildsFetch" style="padding:4px 12px;font-size:12px">ビルド一覧を取得</button>
               <span style="font-size:11px;color:var(--text-dim)">GitHub から最新リリースのビルド一覧を取得します</span>`}
         </div>
@@ -1064,27 +1103,58 @@
         if(dir) await applyModelsDir(dir)
       })
       document.getElementById('modelsDirReset')?.addEventListener('click',()=>applyModelsDir(''))
-      document.getElementById('llamaVersionApply')?.addEventListener('click',async()=>{
-        const sel=document.getElementById('llamaVersionSel')
-        if(!sel) return
+      el.querySelectorAll('[data-llama-use]').forEach(btn=>btn.addEventListener('click',async()=>{
         try{
-          const res=await fetch(`${API}/runtime/llama/select`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({version:sel.value})})
-          if(!res.ok) throw new Error(await res.text())
+          await selectLlamaVersion(btn.dataset.llamaUse)
+          _llamaUpdateNote='使用バージョンを切り替えました。ロード中のモデルは、ロードし直すと切り替え後のバージョンで動きます'
+          if(_llamaBuilds) await refreshLlamaBuilds().catch(()=>{})
           await loadRuntimeStatus()
         }catch(e){ alert('切り替えに失敗しました: '+e.message) }
-      })
+      }))
+      el.querySelectorAll('[data-llama-del]').forEach(btn=>btn.addEventListener('click',async()=>{
+        const version=btn.dataset.llamaDel
+        if(!confirm(`${version} を削除しますか？\nフォルダごと完全に削除します（ごみ箱には入りません）。`)) return
+        try{
+          const res=await fetch(`${API}/runtime/llama/delete`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({version})})
+          if(!res.ok){ const j=await res.json().catch(()=>null); throw new Error(j?.detail||`HTTP ${res.status}`) }
+          _llamaUpdateNote=''
+          if(_llamaBuilds) await refreshLlamaBuilds().catch(()=>{})
+          await loadRuntimeStatus()
+        }catch(e){ alert('削除に失敗しました: '+e.message) }
+      }))
       document.getElementById('llamaBuildsFetch')?.addEventListener('click',async ev=>{
         ev.target.disabled=true; ev.target.textContent='取得中...'
         try{
-          const res=await fetch(`${API}/runtime/llama/builds`)
-          if(!res.ok) throw new Error(`HTTP ${res.status}`)
-          _llamaBuilds=await res.json()
+          await refreshLlamaBuilds()
           renderRuntimeList()
         }catch(e){ ev.target.disabled=false; ev.target.textContent='ビルド一覧を取得'; alert('取得に失敗しました: '+e.message) }
       })
-      document.getElementById('llamaBuildInstall')?.addEventListener('click',()=>{
+      document.getElementById('llamaUpdateCheck')?.addEventListener('click',async ev=>{
+        const label=ev.target.textContent
+        ev.target.disabled=true; ev.target.textContent='確認中...'
+        try{
+          // 2 回目以降（再確認）はキャッシュを使わず GitHub から取り直す
+          await refreshLlamaBuilds(!!_llamaBuilds)
+          renderRuntimeList()
+        }catch(e){ ev.target.disabled=false; ev.target.textContent=label; alert('更新の確認に失敗しました: '+e.message) }
+      })
+      document.getElementById('llamaUpdateApply')?.addEventListener('click',async()=>{
+        const u=_llamaBuilds?.update
+        if(!u?.available) return
+        try{
+          if(u.installed) await selectLlamaVersion(u.version)
+          else if(!await installRuntime('llama-cpp',{asset:u.asset,activate:true})) return
+          _llamaUpdateNote=`b${u.latest_build} に更新しました。ロード中のモデルは、ロードし直すと新しいバージョンで動きます`
+          await refreshLlamaBuilds().catch(()=>{})
+          await loadRuntimeStatus()
+        }catch(e){ alert('更新に失敗しました: '+e.message) }
+      })
+      document.getElementById('llamaBuildInstall')?.addEventListener('click',async()=>{
         const sel=document.getElementById('llamaBuildSel')
-        if(sel) installRuntime('llama-cpp',{asset:sel.value})
+        if(sel && await installRuntime('llama-cpp',{asset:sel.value})){
+          await refreshLlamaBuilds().catch(()=>{})
+          renderRuntimeList()
+        }
       })
       document.getElementById('whisperModelApply')?.addEventListener('click',async()=>{
         const sel=document.getElementById('whisperModelSel')
@@ -1094,6 +1164,16 @@
         catch(e){ alert('インストールに失敗しました: '+e.message) }
       })
       document.getElementById('ffmpegInstall')?.addEventListener('click',()=>installRuntime('ffmpeg'))
+    }
+    // llama.cpp のビルド一覧と更新の有無を取得する（リリース情報はバックエンドが 10 分キャッシュ）
+    async function refreshLlamaBuilds(force=false){
+      const res=await fetch(`${API}/runtime/llama/builds${force?'?refresh=1':''}`)
+      if(!res.ok) throw new Error(`HTTP ${res.status}`)
+      _llamaBuilds=await res.json()
+    }
+    async function selectLlamaVersion(version){
+      const res=await fetch(`${API}/runtime/llama/select`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({version})})
+      if(!res.ok) throw new Error(await res.text())
     }
     // モデルフォルダの切り替え（空文字で既定の models/ に戻す）。
     // 新フォルダに無いモデルを選択中だった場合はバックエンド側でアンロード・先頭モデルに戻る
@@ -1112,10 +1192,12 @@
     }
 
     function _setRuntimeButtonsDisabled(disabled){
-      for(const id of ['modelsDirSelect','modelsDirReset','llamaVersionApply','llamaBuildInstall','llamaBuildsFetch','whisperModelApply','asrEngineApply','ffmpegInstall']){
+      for(const id of ['modelsDirSelect','modelsDirReset','llamaUpdateCheck','llamaUpdateApply','llamaBuildInstall','llamaBuildsFetch','whisperModelApply','asrEngineApply','ffmpegInstall']){
         const b=document.getElementById(id)
         if(b) b.disabled=disabled
       }
+      // LLAMA_CPP_DIR で固定中は元から無効なので触らない
+      if(!_runtimeStatus?.llama_cpp?.env_override) document.querySelectorAll('.llama-ver-btn').forEach(b=>b.disabled=disabled)
     }
     async function installRuntime(component,extra={}){
       if(_runtimeInstalling) return false

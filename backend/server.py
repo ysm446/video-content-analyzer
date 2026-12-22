@@ -504,6 +504,7 @@ class RuntimeInstallRequest(BaseModel):
     component: str  # "llama-cpp" | "whisper" | "ffmpeg"
     asset: Optional[str] = None   # llama-cpp: インストールするビルドのアセット名（省略時は推奨）
     model: Optional[str] = None   # whisper: インストールするモデル名（省略時はデフォルト）
+    activate: bool = False        # llama-cpp: インストール後に使用バージョンへ切り替える（更新用）
 
 
 class LlamaSelectRequest(BaseModel):
@@ -921,11 +922,14 @@ async def runtime_models_dir(req: ModelsDirRequest):
 
 
 @app.get("/runtime/llama/builds")
-async def runtime_llama_builds():
-    """llama.cpp 最新リリースの Windows ビルド一覧（推奨フラグ付き）を返す"""
+async def runtime_llama_builds(refresh: bool = False):
+    """llama.cpp 最新リリースの Windows ビルド一覧（推奨フラグ・更新の有無付き）を返す。
+
+    リリース情報は 10 分キャッシュする。`refresh=1` で GitHub から取り直す。
+    """
     loop = asyncio.get_event_loop()
     try:
-        return await loop.run_in_executor(None, runtime_manager.list_llama_builds)
+        return await loop.run_in_executor(None, lambda: runtime_manager.list_llama_builds(refresh=refresh))
     except Exception as e:
         raise HTTPException(502, f"リリース情報の取得に失敗しました: {e}")
 
@@ -936,6 +940,19 @@ async def runtime_llama_select(req: LlamaSelectRequest):
     if req.version not in runtime_manager.installed_llama_versions():
         raise HTTPException(400, f"インストールされていないバージョンです: {req.version}")
     save_settings({"llama_version": req.version})
+    return {"status": "ok", "version": req.version}
+
+
+@app.post("/runtime/llama/delete")
+async def runtime_llama_delete(req: LlamaSelectRequest):
+    """インストール済みの llama-server バージョン（フォルダ）を削除する（使用中のものは不可）"""
+    loop = asyncio.get_event_loop()
+    try:
+        await loop.run_in_executor(None, runtime_manager.delete_llama_version, req.version)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except PermissionError as e:
+        raise HTTPException(409, str(e))
     return {"status": "ok", "version": req.version}
 
 
@@ -990,6 +1007,11 @@ async def runtime_install(req: RuntimeInstallRequest):
                     asset=req.asset,
                     model=req.model,
                 )
+                new_version = status.pop("installed_llama_version", None)
+                if req.activate and new_version:
+                    # 更新: 入れたビルドを使用バージョンにする（旧バージョンは残すので戻せる）
+                    save_settings({"llama_version": new_version})
+                    status = runtime_manager.get_status(asr.model_id, asr_engine)
                 model_catalog.invalidate_cache()
                 q.put(("done", json.dumps(status, ensure_ascii=False)))
             except cancel.CanceledError:
