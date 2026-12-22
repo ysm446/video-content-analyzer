@@ -53,6 +53,7 @@ ASR_ENGINE_CHOICES = [
 
 _UA_HEADERS = {"User-Agent": "video-content-analyzer"}
 LLAMA_LATEST_RELEASE_API = "https://api.github.com/repos/ggml-org/llama.cpp/releases/latest"
+LLAMA_RELEASES_API = "https://api.github.com/repos/ggml-org/llama.cpp/releases"
 LLAMA_TAG_RELEASE_API = "https://api.github.com/repos/ggml-org/llama.cpp/releases/tags/{tag}"
 # 安定版リリース（vX.Y.Z）に付く、バイナリを持つビルド（bNNNN）のタグ名を書いたアセット
 LLAMA_BUILD_POINTER_ASSET = "nightly-tag.txt"
@@ -239,6 +240,7 @@ def get_status(whisper_active: str | None = None, asr_engine: str | None = None)
             "version": active_llama.name if active_llama else "",
             "path": env_dir or (str(active_llama) if active_llama else ""),
             "env_override": bool(env_dir),
+            "channel": llama_channel(),
             "versions": installed_llama_versions(),
             "version_sizes": {
                 name: _dir_size(LLAMA_SERVER_DIR / name) for name in installed_llama_versions()
@@ -332,22 +334,68 @@ _LLAMA_WIN_ASSET_RE = re.compile(r"^llama-b\d+-bin-win-([a-z0-9.-]+)-x64\.zip$")
 # インストール先フォルダ名（アセット名から .zip を除いたもの）→ ビルド番号・variant
 _LLAMA_VERSION_DIR_RE = re.compile(r"^llama-b(\d+)-bin-win-([a-z0-9.-]+)-x64$")
 _LLAMA_TAG_RE = re.compile(r"^b(\d+)$")
+_LLAMA_ASSET_TAG_RE = re.compile(r"^llama-(b\d+)-bin-")
 _CUDA_VARIANT_RE = re.compile(r"^cuda-([\d.]+)$")
 
-# 最新リリース情報のメモリキャッシュ（更新確認のたびに GitHub API を叩かないため）
+# ビルドの取得元。stable = 安定版（vX.Y.Z）が指すビルド、latest = 最新の bNNNN ビルド（開発版・プレリリース）
+LLAMA_CHANNELS = ("stable", "latest")
+_LATEST_SCAN_COUNT = 10  # latest で調べる直近リリース数
+
+# リリース情報のメモリキャッシュ（取得元ごと。更新確認のたびに GitHub API を叩かないため）
 _RELEASE_CACHE_TTL = 600.0
-_release_cache: tuple[float, dict] | None = None
+_release_cache: dict[str, tuple[float, dict]] = {}
 
 
-def _fetch_latest_release(refresh: bool = False) -> dict:
-    """llama.cpp の最新リリース情報を返す（10 分キャッシュ。refresh で取り直す）。"""
-    global _release_cache
+def llama_channel() -> str:
+    """設定画面で選んだ取得元（settings.json の llama_channel。既定は stable）。"""
+    value = _load_settings().get("llama_channel")
+    return value if value in LLAMA_CHANNELS else "stable"
+
+
+def _fetch_release(channel: str = "stable", refresh: bool = False) -> dict:
+    """取得元に応じた llama.cpp のリリース情報を返す（10 分キャッシュ。refresh で取り直す）。"""
+    if channel not in LLAMA_CHANNELS:
+        channel = "stable"
     now = time.monotonic()
-    if not refresh and _release_cache and now - _release_cache[0] < _RELEASE_CACHE_TTL:
-        return _release_cache[1]
-    release = _resolve_build_release(_fetch_json(LLAMA_LATEST_RELEASE_API))
-    _release_cache = (now, release)
+    cached = _release_cache.get(channel)
+    if not refresh and cached and now - cached[0] < _RELEASE_CACHE_TTL:
+        return cached[1]
+    if channel == "latest":
+        release = _pick_latest_build_release(
+            _fetch_json(f"{LLAMA_RELEASES_API}?per_page={_LATEST_SCAN_COUNT}")
+        )
+    else:
+        release = _resolve_build_release(_fetch_json(LLAMA_LATEST_RELEASE_API))
+    _release_cache[channel] = (now, release)
     return release
+
+
+def _win_variants(release: dict) -> set[str]:
+    """リリースに含まれる（アップロード済みの）Windows x64 ビルドの variant 集合。"""
+    out = set()
+    for a in release.get("assets") or []:
+        m = _LLAMA_WIN_ASSET_RE.match(a.get("name", ""))
+        if m and a.get("state", "uploaded") == "uploaded":
+            out.add(m.group(1))
+    return out
+
+
+def _pick_latest_build_release(releases: list[dict]) -> dict:
+    """直近のリリース一覧から、ビルドが出そろっている最新の bNNNN リリースを選ぶ。
+
+    bNNNN は数十分おきに出て、公開直後はアセットのアップロード途中（CUDA ビルドがまだ無い等）の
+    ことがある。直近の中で Windows ビルドの種類が最も多いリリースと同じ数だけそろっている
+    もののうち、ビルド番号が最大のものを返す。
+    """
+    candidates = []
+    for r in releases:
+        tm = _LLAMA_TAG_RE.match(r.get("tag_name") or "")
+        if tm and not r.get("draft"):
+            candidates.append((int(tm.group(1)), len(_win_variants(r)), r))
+    full = max((n for _b, n, _r in candidates), default=0)
+    if full == 0:
+        raise RuntimeError("最新ビルドに Windows 用のビルドが見つかりませんでした")
+    return max((c for c in candidates if c[1] == full), key=lambda c: c[0])[2]
 
 
 def _resolve_build_release(latest: dict) -> dict:
@@ -439,16 +487,18 @@ def _llama_update_info(tag: str, builds: list[dict], current: str, installed: li
     }
 
 
-def list_llama_builds(release: dict | None = None, refresh: bool = False) -> dict:
-    """llama.cpp 最新リリースの Windows x64 ビルド一覧を返す。
+def list_llama_builds(release: dict | None = None, refresh: bool = False,
+                      channel: str | None = None) -> dict:
+    """llama.cpp のリリース（取得元 channel。省略時は設定値）の Windows x64 ビルド一覧を返す。
 
     各ビルドに variant（cuda-13.1 / cpu / vulkan 等）と、この環境への推奨フラグを付ける。
     推奨は「NVIDIA ドライバの対応 CUDA バージョン以下で最大の CUDA ビルド」
     （NVIDIA GPU が無ければ CPU ビルド）。
     `update` に、使用中バージョンから見た更新の有無と更新先ビルドを入れる。
     """
+    channel = channel if channel in LLAMA_CHANNELS else llama_channel()
     if release is None:
-        release = _fetch_latest_release(refresh)
+        release = _fetch_release(channel, refresh)
     assets = release.get("assets") or []
     sizes = {a.get("name", ""): int(a.get("size") or 0) for a in assets}
     builds = []
@@ -487,6 +537,7 @@ def list_llama_builds(release: dict | None = None, refresh: bool = False) -> dic
     current = active.name if active and not os.environ.get("LLAMA_CPP_DIR") else ""
     return {
         "tag": tag,
+        "channel": channel,
         "stable_tag": release.get("stable_tag") or "",
         "driver_cuda": ".".join(str(x) for x in driver_cuda) if driver_cuda else "",
         "builds": builds,
@@ -495,21 +546,31 @@ def list_llama_builds(release: dict | None = None, refresh: bool = False) -> dic
 
 
 def install_llama_cpp(progress_cb, asset_name: str | None = None) -> dict:
-    """llama.cpp の最新リリース（安定版が指すビルド）からビルドをダウンロードして runtime/llama-server/ に展開する。
+    """llama.cpp のビルドをダウンロードして runtime/llama-server/ に展開する。
 
-    asset_name: インストールするアセット名（設定画面で選択）。省略時は推奨ビルド。
-    CUDA ビルドの場合は対応する cudart 同梱 zip も一緒に展開する。
+    asset_name: インストールするアセット名（設定画面で選択）。アセット名に含まれるビルド番号の
+    リリースから取得する（一覧を取ってから次のビルドが出ていても、選んだものを入れられる）。
+    省略時は安定版の推奨ビルド。CUDA ビルドの場合は対応する cudart 同梱 zip も一緒に展開する。
     """
     progress_cb({"status": "resolving", "message": "リリース情報を確認中..."})
-    release = _fetch_latest_release(refresh=True)
-    assets = release.get("assets") or []
-
     if asset_name:
+        am = _LLAMA_ASSET_TAG_RE.match(asset_name)
+        if not am or not _LLAMA_WIN_ASSET_RE.match(asset_name):
+            raise ValueError(f"リリースに存在しないビルドです: {asset_name}")
+        try:
+            release = _fetch_json(LLAMA_TAG_RELEASE_API.format(tag=am.group(1)))
+        except error.HTTPError as e:
+            if e.code == 404:
+                raise ValueError(f"リリースに存在しないビルドです: {asset_name}") from e
+            raise
+        assets = release.get("assets") or []
         main_asset = next((a for a in assets if a.get("name") == asset_name), None)
-        if main_asset is None or not _LLAMA_WIN_ASSET_RE.match(asset_name):
+        if main_asset is None:
             raise ValueError(f"リリースに存在しないビルドです: {asset_name}")
     else:
-        info = list_llama_builds(release)
+        release = _fetch_release("stable", refresh=True)
+        assets = release.get("assets") or []
+        info = list_llama_builds(release, channel="stable")
         rec = next((b for b in info["builds"] if b["recommended"]), None)
         if rec is None:
             raise RuntimeError("対応する Windows ビルドがリリースに見つかりませんでした")

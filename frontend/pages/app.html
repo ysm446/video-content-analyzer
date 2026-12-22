@@ -1034,7 +1034,10 @@
         llamaUpdateInner=`<span style="font-size:12px">b${up.current_build} → b${up.latest_build}（${_llamaBuilds.stable_tag?escHtml(_llamaBuilds.stable_tag)+'・':''}${escHtml(up.variant)}${up.installed?'・インストール済み':` ・ ${_fmtBytes(up.size)}`}）</span>
           <button class="btn btn-primary" id="llamaUpdateApply" style="padding:4px 12px;font-size:12px">${up.installed?'切り替え':'更新'}</button>`
       }else{
-        const msg=up?.current_build!=null&&up?.latest_build!=null?`最新です（b${up.current_build}）`:`バージョンを比較できません（最新: ${escHtml(_llamaBuilds.tag||'不明')}）`
+        const chName=_llamaBuilds.channel==='latest'?'最新ビルド':`安定版${_llamaBuilds.stable_tag?' '+escHtml(_llamaBuilds.stable_tag):''}`
+        const msg=up?.current_build==null||up?.latest_build==null?`バージョンを比較できません（${chName}: ${escHtml(_llamaBuilds.tag||'不明')}）`
+          :up.current_build>up.latest_build?`使用中の b${up.current_build} は${chName}（b${up.latest_build}）より新しいビルドです`
+          :`最新です（${chName} b${up.latest_build}）`
         llamaUpdateInner=`<span style="font-size:12px;color:var(--text-dim)">${msg}</span>
           <button class="btn btn-ghost" id="llamaUpdateCheck" style="padding:4px 12px;font-size:12px">再確認</button>`
       }
@@ -1043,18 +1046,28 @@
           ${llamaUpdateInner}
         </div>
         ${_llamaUpdateNote?`<div style="font-size:11px;color:var(--text-dim);margin-top:4px">${escHtml(_llamaUpdateNote)}</div>`:''}`:''
+      // 取得元: 安定版（vX.Y.Z が指すビルド）か、最新の bNNNN ビルド（開発版）か。更新と新規インストールの両方に効く
+      const llamaChannelHtml=`<div class="frame-setting" style="margin-top:8px">
+          <label style="font-size:12px">取得元：</label>
+          <select id="llamaChannelSel" style="${RUNTIME_SEL_STYLE}">
+            <option value="stable"${lc.channel!=='latest'?' selected':''}>安定版</option>
+            <option value="latest"${lc.channel==='latest'?' selected':''}>最新ビルド（開発版）</option>
+          </select>
+          <span style="font-size:11px;color:var(--text-dim)">${lc.channel==='latest'?'数十分おきに出る開発版です。新しいモデルに早く対応しますが、不安定なことがあります':'通常はこちら。新しいモデルが読めないときは最新ビルドを試してください'}</span>
+        </div>`
       const llamaHtml=`<div style="padding:10px 0;border-bottom:1px solid var(--border)">
         ${_runtimeRowHead(!!lc.installed,'llama.cpp（llama-server）',lc.installed?'インストール済み':'未インストール',lc.env_override?'LLAMA_CPP_DIR 環境変数で固定中':'')}
         <div style="font-size:11px;color:var(--text-dim);margin-top:4px">翻訳・動画分析の推論エンジン</div>
         <div style="font-size:12px;margin-top:8px">インストール済み：${versions.length?'':'<span style="color:var(--text-dim)">ありません</span>'}</div>
         ${versions.length?`<div class="runtime-ver-list">${versionRows}</div>`:''}
+        ${llamaChannelHtml}
         ${llamaUpdateHtml}
         <div class="frame-setting" style="margin-top:6px">
           <label style="font-size:12px">新規インストール：</label>
           ${_llamaBuilds
             ?`<select id="llamaBuildSel" style="${RUNTIME_SEL_STYLE}">${buildOptions}</select>
               <button class="btn btn-primary" id="llamaBuildInstall" style="padding:4px 12px;font-size:12px">インストール</button>
-              <span style="font-size:11px;color:var(--text-dim)">${escHtml(_llamaBuilds.tag||'')}${_llamaBuilds.stable_tag?`（${escHtml(_llamaBuilds.stable_tag)}）`:''}${_llamaBuilds.driver_cuda?` ｜ ドライバ対応 CUDA ${escHtml(_llamaBuilds.driver_cuda)}`:''}</span>`
+              <span style="font-size:11px;color:var(--text-dim)">${escHtml(_llamaBuilds.tag||'')}${_llamaBuilds.stable_tag?`（${escHtml(_llamaBuilds.stable_tag)}）`:_llamaBuilds.channel==='latest'?'（最新ビルド）':''}${_llamaBuilds.driver_cuda?` ｜ ドライバ対応 CUDA ${escHtml(_llamaBuilds.driver_cuda)}`:''}</span>`
             :`<button class="btn btn-ghost" id="llamaBuildsFetch" style="padding:4px 12px;font-size:12px">ビルド一覧を取得</button>
               <span style="font-size:11px;color:var(--text-dim)">GitHub から最新リリースのビルド一覧を取得します</span>`}
         </div>
@@ -1122,6 +1135,19 @@
           await loadRuntimeStatus()
         }catch(e){ alert('削除に失敗しました: '+e.message) }
       }))
+      document.getElementById('llamaChannelSel')?.addEventListener('change',async ev=>{
+        const sel=ev.target
+        sel.disabled=true
+        try{
+          const res=await fetch(`${API}/runtime/llama/channel`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({channel:sel.value})})
+          if(!res.ok) throw new Error(await res.text())
+          // 取得元を変えたら、その取得元の一覧と更新の有無を取り直す（失敗しても切り替え自体は有効）
+          _llamaBuilds=null
+          _llamaUpdateNote=''
+          await refreshLlamaBuilds().catch(()=>{})
+        }catch(e){ alert('取得元の切り替えに失敗しました: '+e.message) }
+        await loadRuntimeStatus()
+      })
       document.getElementById('llamaBuildsFetch')?.addEventListener('click',async ev=>{
         ev.target.disabled=true; ev.target.textContent='取得中...'
         try{
@@ -1192,7 +1218,7 @@
     }
 
     function _setRuntimeButtonsDisabled(disabled){
-      for(const id of ['modelsDirSelect','modelsDirReset','llamaUpdateCheck','llamaUpdateApply','llamaBuildInstall','llamaBuildsFetch','whisperModelApply','asrEngineApply','ffmpegInstall']){
+      for(const id of ['modelsDirSelect','modelsDirReset','llamaChannelSel','llamaUpdateCheck','llamaUpdateApply','llamaBuildInstall','llamaBuildsFetch','whisperModelApply','asrEngineApply','ffmpegInstall']){
         const b=document.getElementById(id)
         if(b) b.disabled=disabled
       }

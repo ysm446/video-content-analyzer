@@ -507,6 +507,10 @@ class RuntimeInstallRequest(BaseModel):
     activate: bool = False        # llama-cpp: インストール後に使用バージョンへ切り替える（更新用）
 
 
+class LlamaChannelRequest(BaseModel):
+    channel: str  # "stable" | "latest"
+
+
 class LlamaSelectRequest(BaseModel):
     version: str  # runtime/llama-server/ 配下のフォルダ名
 
@@ -923,8 +927,9 @@ async def runtime_models_dir(req: ModelsDirRequest):
 
 @app.get("/runtime/llama/builds")
 async def runtime_llama_builds(refresh: bool = False):
-    """llama.cpp 最新リリースの Windows ビルド一覧（推奨フラグ・更新の有無付き）を返す。
+    """llama.cpp の Windows ビルド一覧（推奨フラグ・更新の有無付き）を返す。
 
+    取得元は設定値（`llama_channel`: stable=安定版 / latest=最新ビルド）。
     リリース情報は 10 分キャッシュする。`refresh=1` で GitHub から取り直す。
     """
     loop = asyncio.get_event_loop()
@@ -941,6 +946,15 @@ async def runtime_llama_select(req: LlamaSelectRequest):
         raise HTTPException(400, f"インストールされていないバージョンです: {req.version}")
     save_settings({"llama_version": req.version})
     return {"status": "ok", "version": req.version}
+
+
+@app.post("/runtime/llama/channel")
+async def runtime_llama_channel(req: LlamaChannelRequest):
+    """llama.cpp ビルドの取得元（stable=安定版 / latest=最新ビルド）を切り替える"""
+    if req.channel not in runtime_manager.LLAMA_CHANNELS:
+        raise HTTPException(400, f"未対応の取得元です: {req.channel}")
+    save_settings({"llama_channel": req.channel})
+    return {"status": "ok", "channel": req.channel}
 
 
 @app.post("/runtime/llama/delete")
