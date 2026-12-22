@@ -161,7 +161,8 @@ asyncio.run_in_executor(None, ...) でブロッキング推論を非同期化
 - `POST /review/models` — VL モデル切り替え（`model_history` に記録）
 - `POST /review/load` — VL モデルを明示的にロード
 - `POST /review/unload` — VL モデルを VRAM から解放
-- `POST /review/analyze` — 動画分析（SSE）。`video_kind`（既定 auto）が話題主導の種類で字幕があるときは
+- `POST /review/analyze` — 動画分析（SSE）。`reasoning_effort`（`low`（既定）/ `medium` / `high` / `xhigh`）は
+  思考を段階で指定するモデルにだけ効く（`/review/qa` も同じ）。`video_kind`（既定 auto）が話題主導の種類で字幕があるときは
   coarse パスのあと `outlining` イベントを流し、字幕から話題アウトラインを作って映像主導の scenes を
   置き換える（refine は行わない）。結果に `video_kind` / `chapter_basis` を含む（→ docs/design/video-kinds.md）
 - `POST /review/qa` — 動画への質問（SSE）。`history` で直近ターンを渡すマルチターン対応。
@@ -212,7 +213,7 @@ asyncio.run_in_executor(None, ...) でブロッキング推論を非同期化
 
 ### 設定
 - `GET  /ui-settings` — UI 設定取得（volume / playback_rate / frame_mode / screenshot_format /
-  root_folder / show_file_panel / video_kind / report_use_llm / report_rebuild_chapters /
+  root_folder / show_file_panel / video_kind / reasoning_effort / report_use_llm / report_rebuild_chapters /
   report_images_per_chapter / report_layout / show_sysinfo 等。`video_kinds` に種類の選択肢）
 - `POST /ui-settings` — UI 設定保存
 
@@ -417,7 +418,16 @@ error            → {message}
 
 ## 翻訳・VL の実装方針
 
-- system prompt に `/no_think` を付与して thinking モードを無効化
+- system prompt に `/no_think` を付与して thinking モードを無効化（Qwen 系向け。llama-server も
+  `--reasoning off --reasoning-budget 0` で起動する）
+- **思考をオフにできず強さだけ指定するモデル（Muse Glimmer 等）**には上の指定が効かず、無指定だと
+  最大強度（xhigh）で思考して max_tokens を使い切る。`llama_server.py` が `/props` のチャットテンプレートを
+  見て「`reasoning_effort` があり `enable_thinking` が無い」モデルを検出し（`supports_reasoning_effort()`）、
+  そのモデルにだけリクエストへ `reasoning_effort` を付け、思考分の余裕を `max_tokens` に上乗せする
+  （low 512 / medium 1024 / high 3072 / xhigh 6144。フレーム予算もこの分を引いて計算）。
+  翻訳・補正・用語集・章立て・レポート・おすすめ質問は `low` 固定、動画分析とチャットは
+  ui-settings の `reasoning_effort`（既定 low。動画分析のオプション「思考の強さ」）を使う。
+  他のモデルのリクエストは従来どおり
 - VL モデルは Q&A のために分析後も VRAM に保持（モデル管理ポップアップでアンロード）
 - ASR は使用後即アンロード（VL と VRAM を共有するため）
 - 翻訳と辞書検索は `translator` インスタンスを共用（`translator_lookup` は廃止済み）

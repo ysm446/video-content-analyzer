@@ -41,6 +41,18 @@ LLAMA_CPP_CTX = int(os.environ.get("LLAMA_CPP_CTX", "16384"))
 # トークンまで数分かかることがあるので長め（中断は cancel フラグで接続を閉じる）
 LLAMA_HTTP_TIMEOUT = float(os.environ.get("LLAMA_HTTP_TIMEOUT", "600"))
 
+# 思考の強さ（reasoning_effort）。思考をオン/オフではなく段階で指定するモデル（Muse Glimmer 等）向け。
+# こうしたモデルは --reasoning off や /no_think が効かず、無指定だと最大強度で思考するので、
+# チャットテンプレートが reasoning_effort を受け取るモデルにだけリクエストで段階を渡す。
+REASONING_EFFORTS = ("low", "medium", "high", "xhigh")
+DEFAULT_REASONING_EFFORT = "low"
+# 思考トークンも max_tokens に数えられるので、段階に応じて出力上限に上乗せする余裕
+_REASONING_HEADROOM = {"low": 512, "medium": 1024, "high": 3072, "xhigh": 6144}
+
+
+def normalize_reasoning_effort(value) -> str:
+    return value if value in REASONING_EFFORTS else DEFAULT_REASONING_EFFORT
+
 
 class LlamaServerManager:
     def __init__(
@@ -60,6 +72,8 @@ class LlamaServerManager:
         self._current_model_path: Path | None = None
         self._current_mmproj_path: Path | None = None
         self._clients: dict[str, str] = {}
+        # ロード中モデルのテンプレートが reasoning_effort に対応するか（None = 未確認。起動・停止でリセット）
+        self._reasoning_effort_supported: bool | None = None
 
     # ------------------------------------------------------------------ #
     #  HTTP ヘルパー
@@ -145,6 +159,7 @@ class LlamaServerManager:
                 cmd += ["-ngl", "999"]
 
             self._process = subprocess.Popen(cmd, cwd=str(exe.parent))
+            self._reasoning_effort_supported = None
             self._current_model_id = model_id
             self._current_model_path = model_path
             self._current_mmproj_path = mmproj_path
@@ -165,6 +180,7 @@ class LlamaServerManager:
         with self._lock:
             proc = self._process
             self._process = None
+            self._reasoning_effort_supported = None
             self._current_model_id = None
             self._current_model_path = None
             self._current_mmproj_path = None
@@ -211,7 +227,42 @@ class LlamaServerManager:
     # ------------------------------------------------------------------ #
     #  推論
     # ------------------------------------------------------------------ #
-    def _open_stream(self, messages: list[dict], max_tokens: int, response_format: dict | None = None):
+    def supports_reasoning_effort(self) -> bool:
+        """ロード中モデルが「思考をオフにできず、強さ（reasoning_effort）だけ指定できる」モデルか。
+
+        llama-server の /props が返すテンプレート本文で判定し、プロセスごとに 1 回だけ問い合わせる。
+        未ロード・取得失敗時は False（従来どおりのリクエストを送る）。
+        """
+        cached = self._reasoning_effort_supported
+        if cached is not None:
+            return cached
+        proc = self._process
+        if proc is None or proc.poll() is not None:
+            return False
+        try:
+            props = self._request_json("GET", "/props", timeout=5.0)
+            template = str(props.get("chat_template") or "")
+            # enable_thinking を持つテンプレート（Qwen 系等）は --reasoning off で思考ごと切れるので対象外。
+            # 段階指定しか無いテンプレートだけを対応モデルとして扱う
+            supported = "reasoning_effort" in template and "enable_thinking" not in template
+        except Exception:
+            return False
+        self._reasoning_effort_supported = supported
+        if supported:
+            print(f"[LlamaServer:{self._label}] reasoning_effort 対応テンプレートを検出")
+        return supported
+
+    def reasoning_headroom(self, reasoning_effort: str = DEFAULT_REASONING_EFFORT) -> int:
+        """思考分として max_tokens に上乗せするトークン数（非対応モデルは 0）。
+
+        フレーム予算など、出力上限をコンテキストから差し引く側もこの値を足して計算する。
+        """
+        if not self.supports_reasoning_effort():
+            return 0
+        return _REASONING_HEADROOM[normalize_reasoning_effort(reasoning_effort)]
+
+    def _open_stream(self, messages: list[dict], max_tokens: int, response_format: dict | None = None,
+                     reasoning_effort: str = DEFAULT_REASONING_EFFORT):
         """/v1/chat/completions をストリーミングで開き、HTTPResponse を返す。"""
         payload = {
             "messages": messages,
@@ -222,6 +273,10 @@ class LlamaServerManager:
             "cache_prompt": True,
             "stream": True,
         }
+        if self.supports_reasoning_effort():
+            effort = normalize_reasoning_effort(reasoning_effort)
+            payload["reasoning_effort"] = effort
+            payload["max_tokens"] = max_tokens + _REASONING_HEADROOM[effort]
         if response_format is not None:
             # llama-server は json_schema を GBNF 文法に変換して出力を構文的に制約する
             payload["response_format"] = response_format
@@ -233,7 +288,8 @@ class LlamaServerManager:
         )
         return request.urlopen(req, timeout=LLAMA_HTTP_TIMEOUT)
 
-    def chat_with_meta(self, model_id: str, messages: list[dict], max_tokens: int, response_format: dict | None = None) -> tuple[str, dict]:
+    def chat_with_meta(self, model_id: str, messages: list[dict], max_tokens: int, response_format: dict | None = None,
+                       reasoning_effort: str = DEFAULT_REASONING_EFFORT) -> tuple[str, dict]:
         """非ストリーミング相当の推論。(テキスト, {"usage", "finish_reason"}) を返す。
 
         中断に即応するため内部はストリーミング（stream_chat_with_meta）で受信し、
@@ -242,7 +298,7 @@ class LlamaServerManager:
         finish_reason が "length" のときは max_tokens で打ち切られている。
         """
         parts: list[str] = []
-        gen = self.stream_chat_with_meta(model_id, messages, max_tokens, response_format)
+        gen = self.stream_chat_with_meta(model_id, messages, max_tokens, response_format, reasoning_effort)
         meta: dict = {"usage": {}, "finish_reason": ""}
         while True:
             try:
@@ -253,7 +309,8 @@ class LlamaServerManager:
                 break
         return "".join(parts).strip(), meta
 
-    def stream_chat_with_meta(self, model_id: str, messages: list[dict], max_tokens: int, response_format: dict | None = None):
+    def stream_chat_with_meta(self, model_id: str, messages: list[dict], max_tokens: int, response_format: dict | None = None,
+                              reasoning_effort: str = DEFAULT_REASONING_EFFORT):
         """ストリーミング推論。content の断片を yield し、終了時に {"usage", "finish_reason"} を return する。
 
         llama-server は HTTP 200 でストリームを始めた後のエラー（画像処理失敗・コンテキスト超過等）を
@@ -265,7 +322,7 @@ class LlamaServerManager:
         finish_reason: str | None = None
         saw_done = False
         try:
-            with self._open_stream(messages, max_tokens, response_format) as resp:
+            with self._open_stream(messages, max_tokens, response_format, reasoning_effort) as resp:
                 for raw_line in resp:
                     if cancel.is_canceled():
                         resp.close()

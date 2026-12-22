@@ -695,6 +695,16 @@
                   <option value="en">英語</option>
                 </select>
               </div>
+              <div class="frame-setting">
+                <label for="reasoningEffort">思考の強さ：</label>
+                <select id="reasoningEffort">
+                  <option value="low" selected>弱（速い）</option>
+                  <option value="medium">中</option>
+                  <option value="high">強</option>
+                  <option value="xhigh">最強（遅い）</option>
+                </select>
+              </div>
+              <div class="frame-hint process-hint">動画分析とチャットに効きます。思考を段階で指定するモデル（Muse Glimmer など）専用で、ほかのモデルでは無視されます。強くするほど遅くなり、一度に送れるフレームが減ります。</div>
               <div class="frame-hint process-hint" id="frameHint"></div>
             </div>
 </fieldset></div>
@@ -3550,6 +3560,8 @@
     function getFrameMode(){ return document.querySelector('input[name="frameMode"]:checked').value }
     function getAnalysisMode(){ return document.querySelector('input[name="analysisMode"]:checked').value }
     function getOutputLang(){ return outputLangSel.value==='en'?'en':'ja' }
+    const reasoningEffortSel=document.getElementById('reasoningEffort')
+    function getReasoningEffort(){ return ['low','medium','high','xhigh'].includes(reasoningEffortSel.value)?reasoningEffortSel.value:'low' }
     const videoKindSel=document.getElementById('videoKind')
     const VIDEO_KINDS=['auto','presentation','talk','tutorial','footage']
     function getVideoKind(){ return VIDEO_KINDS.includes(videoKindSel.value)?videoKindSel.value:'auto' }
@@ -3592,6 +3604,7 @@
       updateFrameHint(); saveUiSettings({analysis_mode:getAnalysisMode()})
     }))
     outputLangSel.addEventListener('change',()=>saveUiSettings({output_lang:getOutputLang()}))
+    reasoningEffortSel.addEventListener('change',()=>saveUiSettings({reasoning_effort:getReasoningEffort()}))
     subtitleDisplaySel.addEventListener('change',()=>{
       const mode=getSubtitleDisplay()
       applySubtitleDisplay(mode)
@@ -3745,6 +3758,7 @@
         state.analysisExpanded.scenes = s.analysis_scenes_expanded !== false
         state.analysisExpanded.spec = s.analysis_spec_expanded !== false
         outputLangSel.value=(s.output_lang==='en')?'en':'ja'
+        reasoningEffortSel.value=['low','medium','high','xhigh'].includes(s.reasoning_effort)?s.reasoning_effort:'low'
         subtitleDisplaySel.value = s.subtitle_display === 'overlay' ? 'overlay' : 'below'
         subtitleFontSel.value = ['noto','biz','yugothic','meiryo'].includes(s.subtitle_font) ? s.subtitle_font : 'noto'
         translationModeSel.value = s.translation_mode === 'fast' ? 'fast' : 'quality'
@@ -4004,7 +4018,7 @@
       let sawModelLoad=false
       const ac=beginCancelable()
       try{
-        const res=await fetch(`${API}/review/analyze`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({video_path:targetVideo,max_frames:parseInt(document.getElementById('maxFrames').value),min_interval:MIN_INTERVAL,transcript:state.origTranscript,frame_mode:getFrameMode(),analysis_mode:getAnalysisMode(),output_lang:getOutputLang(),video_kind:getVideoKind()})})
+        const res=await fetch(`${API}/review/analyze`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({reasoning_effort:getReasoningEffort(),video_path:targetVideo,max_frames:parseInt(document.getElementById('maxFrames').value),min_interval:MIN_INTERVAL,transcript:state.origTranscript,frame_mode:getFrameMode(),analysis_mode:getAnalysisMode(),output_lang:getOutputLang(),video_kind:getVideoKind()})})
         await readSSE(res,event=>{
           if(event.status==='done'&&state.videoPath!==targetVideo){
             // 別の動画に切り替わっている: 結果（未保存の下書き）は破棄し、ステータスだけ更新する
@@ -4119,7 +4133,7 @@
         requestAnimationFrame(flushAnswer)
       }
       try{
-        const res=await fetch(`${API}/review/qa`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({video_path:state.videoPath,question:q,max_frames:parseInt(document.getElementById('maxFrames').value),min_interval:MIN_INTERVAL,transcript:state.origTranscript,frame_mode:getFrameMode(),history:state.qaChat.slice(-3),bookmarks:bookmarksForLlm()})})
+        const res=await fetch(`${API}/review/qa`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({reasoning_effort:getReasoningEffort(),video_path:state.videoPath,question:q,max_frames:parseInt(document.getElementById('maxFrames').value),min_interval:MIN_INTERVAL,transcript:state.origTranscript,frame_mode:getFrameMode(),history:state.qaChat.slice(-3),bookmarks:bookmarksForLlm()})})
         await readSSE(res,event=>{
           if(event.status==='loading_model'){ sawModelLoad=true; beginImplicitModelLoad(); thinking.textContent='モデルをロード中...'; updateGlobalStatus('qa','running','モデルをロード中...') }
           else if(event.status==='extracting_frames'){ thinking.textContent='フレーム抽出中...'; updateGlobalStatus('qa','running','フレーム抽出中...') }

@@ -30,6 +30,7 @@ from .subtitle import segments_to_srt, srt_file_to_segments, save_srt, make_outp
 from .video_reviewer import VideoReviewer, available_review_models, get_prompts as _review_prompts, parse_timestamp_seconds
 from . import prompts as _prompts
 from . import cancel
+from .llama_server import normalize_reasoning_effort, REASONING_EFFORTS
 from . import runtime_manager
 from . import report as report_builder
 from . import outline as outline_builder
@@ -476,6 +477,7 @@ class ReviewRequest(BaseModel):
     analysis_mode: str  = "speed"    # "speed" | "balanced" | "quality"
     output_lang: str = "ja"          # "ja" | "en"
     video_kind: str = "auto"         # backend/outline.py の VIDEO_KINDS（章分けの基準・粒度・章名の付け方）
+    reasoning_effort: str = "low"    # 思考の強さ（"low" | "medium" | "high" | "xhigh"。対応モデルのみ有効）
 
 
 class QuestionsRequest(BaseModel):
@@ -494,6 +496,7 @@ class QARequest(BaseModel):
     frame_mode:   str   = "uniform"  # "uniform" | "scene"
     history:      Optional[list[dict]] = None  # 直近の [{question, answer}, ...]（マルチターン用）
     bookmarks:    Optional[list[dict]] = None  # ユーザーのしおり [{time_sec, title, comment}, ...]
+    reasoning_effort: str = "low"  # 思考の強さ（"low" | "medium" | "high" | "xhigh"。対応モデルのみ有効）
 
 
 class SetVLModelRequest(BaseModel):
@@ -531,6 +534,7 @@ class UISettingsRequest(BaseModel):
     frame_mode: Optional[str] = None  # "uniform" | "scene"
     max_frames: Optional[int] = None
     analysis_mode: Optional[str] = None  # "speed" | "balanced" | "quality"
+    reasoning_effort: Optional[str] = None  # 分析・チャットの思考の強さ（"low" | "medium" | "high" | "xhigh"）
     volume: Optional[float] = None
     playback_rate: Optional[float] = None
     output_lang: Optional[str] = None  # "ja" | "en"
@@ -780,6 +784,7 @@ def get_ui_settings():
         "frame_mode": s.get("frame_mode", "uniform"),
         "max_frames": s.get("max_frames", 30),
         "analysis_mode": s.get("analysis_mode", "speed"),
+        "reasoning_effort": normalize_reasoning_effort(s.get("reasoning_effort")),
         "volume": s.get("volume", 1.0),
         "playback_rate": s.get("playback_rate", 1.0),
         "output_lang": s.get("output_lang", "ja"),
@@ -815,6 +820,7 @@ def post_ui_settings(req: UISettingsRequest):
     if req.frame_mode is not None: to_save["frame_mode"] = req.frame_mode
     if req.max_frames is not None: to_save["max_frames"] = req.max_frames
     if req.analysis_mode is not None: to_save["analysis_mode"] = req.analysis_mode
+    if req.reasoning_effort is not None: to_save["reasoning_effort"] = normalize_reasoning_effort(req.reasoning_effort)
     if req.volume is not None: to_save["volume"] = max(0.0, min(1.0, float(req.volume)))
     if req.playback_rate is not None:
         allowed = {0.5, 0.75, 1.0, 1.25, 1.5}
@@ -1612,6 +1618,7 @@ async def review_analyze(req: ReviewRequest):
         cancel.clear_cancel()
         transcript = req.transcript
         plan = _analysis_plan(req.analysis_mode, req.max_frames)
+        reasoning_effort = normalize_reasoning_effort(req.reasoning_effort)
         kind = outline_builder.resolve_kind(req.video_kind, transcript)
 
         try:
@@ -1645,7 +1652,8 @@ async def review_analyze(req: ReviewRequest):
             })
             try:
                 coarse_result = await loop.run_in_executor(
-                    None, video_reviewer.analyze_frames, frames, transcript, meta.get("timestamps", []), req.output_lang
+                    None, video_reviewer.analyze_frames, frames, transcript, meta.get("timestamps", []), req.output_lang,
+                    False, reasoning_effort
                 )
             except cancel.CanceledError:
                 yield sse_canceled()
@@ -1711,7 +1719,8 @@ async def review_analyze(req: ReviewRequest):
                         )
                         r_transcript = _slice_transcript(transcript, start, end)
                         r_result = await loop.run_in_executor(
-                            None, video_reviewer.analyze_frames, r_frames, r_transcript, r_meta.get("timestamps", []), req.output_lang, True
+                            None, video_reviewer.analyze_frames, r_frames, r_transcript, r_meta.get("timestamps", []), req.output_lang, True,
+                            reasoning_effort
                         )
                         r_gen_meta = r_result.pop("_analysis_meta", {}) if isinstance(r_result, dict) else {}
                         for w in _analysis_warnings(r_gen_meta, "refine"):
@@ -1901,6 +1910,7 @@ async def review_qa(req: QARequest):
                     on_delta=lambda delta: (parts.append(delta), q.put(("answer_delta", delta))),
                     history=req.history,
                     bookmarks=req.bookmarks,
+                    reasoning_effort=normalize_reasoning_effort(req.reasoning_effort),
                 )
                 answer = video_reviewer._clean_generated_text("".join(parts))
                 q.put(("done", json.dumps({"answer": answer, "meta": answer_meta}, ensure_ascii=False)))

@@ -1,6 +1,21 @@
 # 変更履歴
 
 ## 2026-12-23
+- **思考を段階で指定するモデル（Muse Glimmer 1.5）に対応**
+  - 調査: Muse Glimmer のチャットテンプレートは `reasoning_effort`（low / medium / high / xhigh・既定 xhigh）を
+    `Reasoning strength: 8 / 32 / 256 / 512.` という 1 行にして system に足す方式で、思考オフは無い。
+    `/no_think`・`--reasoning off`・`--reasoning-budget 0` はどれも効かず、これまでは常に最大強度で思考していた。
+    json_schema 付きの翻訳を一時 llama-server（IQ2_M）で試すと、無指定では思考だけで上限に達して本文が空、
+    `reasoning_effort: "low"` なら 1.2 秒で正しい JSON が出た
+  - `llama_server.py`: ロード中モデルのテンプレートを `/props` で見て「`reasoning_effort` があり
+    `enable_thinking` が無い」モデルを検出し、そのモデルにだけ `reasoning_effort` を送る。思考トークンも
+    `max_tokens` に数えられるので、段階に応じた余裕（512〜6144）を上乗せし、フレーム予算からも引く。
+    Qwen 3.8 のテンプレートにも `reasoning_effort` はあるが、`enable_thinking` で思考ごと切れるので対象外
+  - 翻訳・補正・用語集・章立て・レポート・おすすめ質問は `low` 固定。動画分析とチャットは、動画分析の
+    オプションに追加した「思考の強さ」（弱 / 中 / 強 / 最強・既定は弱。ui-settings `reasoning_effort`）を使う
+  - 検証: `LlamaServerManager` を一時ポートで直接動かし、Muse Glimmer（IQ2_M）で検出・low / medium / xhigh の
+    JSON 出力、gemma-4 E4B で非対応判定とリクエストが従来どおりなことを確認。フロントはスクリプトの構文チェックのみ。
+    **アプリ画面からの動画分析・チャット・翻訳（Q4_K_M・画像付き）は未確認**
 - **llama.cpp の取得元に「最新ビルド（開発版）」を追加**
   - きっかけ: Muse Glimmer 1.5 がロードに失敗する。原因は安定版 v1.2.0（b13368・2026-12-16）が mmproj の
     projector type `muse-glimmer-1.5` に未対応なこと（llama.cpp 側の対応は 2026-12-18 マージの PR #35153）。

@@ -19,7 +19,7 @@ from .model_catalog import (
     default_review_model_id,
     get_review_model_meta,
 )
-from .llama_server import LlamaServerManager, LLAMA_CPP_CTX
+from .llama_server import LlamaServerManager, LLAMA_CPP_CTX, DEFAULT_REASONING_EFFORT
 from .vram import MAX_PIXELS_PER_FRAME
 from . import prompts
 
@@ -418,13 +418,15 @@ class VideoReviewer:
         n_use = min(n_frames, max(1, avail // tpf))
         return n_use, tpf
 
-    def _prepare_budgeted_messages(self, frames: list[Image.Image], system: str, prompt: str, max_new_tokens: int, timestamps: list[float] | None) -> tuple[list[dict], list[Image.Image], list[float] | None, dict]:
+    def _prepare_budgeted_messages(self, frames: list[Image.Image], system: str, prompt: str, max_new_tokens: int, timestamps: list[float] | None, reasoning_effort: str = DEFAULT_REASONING_EFFORT) -> tuple[list[dict], list[Image.Image], list[float] | None, dict]:
         """ctx 予算に収まるようフレームを間引き・縮小して messages を構築する。
 
         戻り値: (messages, 使用フレーム, 使用タイムスタンプ, 予算情報)
         """
         default_tpf = max(1, int(MAX_PIXELS_PER_FRAME or 200704) // (28 * 28))
-        n_use, tpf = self._fit_frame_budget(len(frames), len(system) + len(prompt), max_new_tokens)
+        # 思考の強さを指定できるモデルは思考分も出力上限に上乗せされるので、その分もコンテキストから引く
+        budget_tokens = max_new_tokens + _vision_server.reasoning_headroom(reasoning_effort)
+        n_use, tpf = self._fit_frame_budget(len(frames), len(system) + len(prompt), budget_tokens)
         use_frames = frames
         use_ts = timestamps
         if n_use < len(frames):
@@ -458,7 +460,7 @@ class VideoReviewer:
             {"role": "user", "content": content},
         ]
 
-    def _infer(self, frames: list[Image.Image], system: str, prompt: str, max_new_tokens: int, timestamps: list[float] | None = None, response_format: dict | None = None) -> tuple[str, dict]:
+    def _infer(self, frames: list[Image.Image], system: str, prompt: str, max_new_tokens: int, timestamps: list[float] | None = None, response_format: dict | None = None, reasoning_effort: str = DEFAULT_REASONING_EFFORT) -> tuple[str, dict]:
         """推論して (テキスト, 生成メタ) を返す。
 
         メタは {"usage", "finish_reason", "elapsed_seconds", "frames_used"}。
@@ -467,10 +469,10 @@ class VideoReviewer:
         print(f"[VideoReviewer] 推論開始: フレーム={len(frames)}枚")
         t0 = time.time()
         messages, use_frames, use_ts, budget_info = self._prepare_budgeted_messages(
-            frames, system, prompt, max_new_tokens, timestamps
+            frames, system, prompt, max_new_tokens, timestamps, reasoning_effort
         )
         try:
-            result, gen_meta = _vision_server.chat_with_meta(self.model_id, messages, max_new_tokens, response_format)
+            result, gen_meta = _vision_server.chat_with_meta(self.model_id, messages, max_new_tokens, response_format, reasoning_effort)
         except RuntimeError as exc:
             msg = str(exc)
             if "failed to process image" not in msg:
@@ -489,7 +491,7 @@ class VideoReviewer:
                 retry_timestamps,
                 max_pixels=retry_pixels,
             )
-            result, gen_meta = _vision_server.chat_with_meta(self.model_id, messages, max_new_tokens, response_format)
+            result, gen_meta = _vision_server.chat_with_meta(self.model_id, messages, max_new_tokens, response_format, reasoning_effort)
             budget_info = {
                 "frames_used": len(retry_frames),
                 "tokens_per_frame": retry_pixels // (28 * 28),
@@ -503,7 +505,7 @@ class VideoReviewer:
         gen_meta["frames_requested"] = len(frames)
         return self._clean_generated_text(result), gen_meta
 
-    def _infer_stream_with_meta(self, frames: list[Image.Image], system: str, prompt: str, max_new_tokens: int, on_delta, timestamps: list[float] | None = None) -> dict:
+    def _infer_stream_with_meta(self, frames: list[Image.Image], system: str, prompt: str, max_new_tokens: int, on_delta, timestamps: list[float] | None = None, reasoning_effort: str = DEFAULT_REASONING_EFFORT) -> dict:
         print(f"[VideoReviewer] ストリーミング推論開始: フレーム={len(frames)}枚")
         t0 = time.time()
         prefix_buffer = ""
@@ -532,11 +534,11 @@ class VideoReviewer:
                     on_delta(delta.replace("<think>", "").replace("</think>", ""))
 
         messages, use_frames, use_ts, budget_info = self._prepare_budgeted_messages(
-            frames, system, prompt, max_new_tokens, timestamps
+            frames, system, prompt, max_new_tokens, timestamps, reasoning_effort
         )
         try:
             try:
-                stream_iter = _vision_server.stream_chat_with_meta(self.model_id, messages, max_new_tokens)
+                stream_iter = _vision_server.stream_chat_with_meta(self.model_id, messages, max_new_tokens, reasoning_effort=reasoning_effort)
                 forward_stream(stream_iter)
             except RuntimeError as exc:
                 msg = str(exc)
@@ -558,7 +560,7 @@ class VideoReviewer:
                     retry_timestamps,
                     max_pixels=retry_pixels,
                 )
-                stream_iter = _vision_server.stream_chat_with_meta(self.model_id, messages, max_new_tokens)
+                stream_iter = _vision_server.stream_chat_with_meta(self.model_id, messages, max_new_tokens, reasoning_effort=reasoning_effort)
                 forward_stream(stream_iter)
                 budget_info = {
                     "frames_used": len(retry_frames),
@@ -1210,7 +1212,7 @@ class VideoReviewer:
                 break
         return "\n".join(rows)
 
-    def analyze_frames(self, frames: list[Image.Image], transcript: str = "", timestamps: list[float] = [], output_lang: str = "ja", scenes_only: bool = False) -> dict:
+    def analyze_frames(self, frames: list[Image.Image], transcript: str = "", timestamps: list[float] = [], output_lang: str = "ja", scenes_only: bool = False, reasoning_effort: str = DEFAULT_REASONING_EFFORT) -> dict:
         self._ensure_loaded()
         prompt = self._build_analyze_prompt(transcript, timestamps, output_lang, scenes_only)
         # scenes_only（refine用）は summary/tags/genre を生成しないので出力上限を抑える
@@ -1222,6 +1224,7 @@ class VideoReviewer:
             max_new_tokens=max_tokens,
             timestamps=timestamps or None,
             response_format=_analysis_response_format(scenes_only),
+            reasoning_effort=reasoning_effort,
         )
         clean = self._strip_code_fences(raw)
         # json_schema 制約により通常はそのままパースできる。フォールバックは
@@ -1251,7 +1254,7 @@ class VideoReviewer:
             {"role": "user", "content": prompt},
         ]
         t0 = time.time()
-        raw, gen_meta = _vision_server.chat_with_meta(self.model_id, messages, max_new_tokens, response_format)
+        raw, gen_meta = _vision_server.chat_with_meta(self.model_id, messages, max_new_tokens, response_format, reasoning_effort)
         gen_meta = dict(gen_meta or {})
         gen_meta["elapsed_seconds"] = round(time.time() - t0, 2)
         return self._clean_generated_text(raw), gen_meta
@@ -1353,7 +1356,7 @@ class VideoReviewer:
                 break
         return out
 
-    def qa_frames_stream_with_meta(self, frames: list[Image.Image], question: str, transcript: str = "", timestamps: list[float] = [], on_delta=None, history: list[dict] | None = None, bookmarks: list[dict] | None = None) -> dict:
+    def qa_frames_stream_with_meta(self, frames: list[Image.Image], question: str, transcript: str = "", timestamps: list[float] = [], on_delta=None, history: list[dict] | None = None, bookmarks: list[dict] | None = None, reasoning_effort: str = DEFAULT_REASONING_EFFORT) -> dict:
         self._ensure_loaded()
         prompt = self._build_qa_prompt(question, transcript, timestamps, history, bookmarks)
         callback = on_delta or (lambda _delta: None)
@@ -1364,4 +1367,5 @@ class VideoReviewer:
             max_new_tokens=QA_MAX_NEW_TOKENS,
             on_delta=callback,
             timestamps=timestamps or None,
+            reasoning_effort=reasoning_effort,
         )
