@@ -6,13 +6,13 @@
 
 ### 字幕生成
 - `GET  /health` — 起動確認
-- `POST /cancel` — 実行中処理の中断要求（全 SSE 処理共通。`backend/cancel.py` のフラグを立てる。
-  SSE 処理が実行中でなければ無視して `accepted: false` を返す。SSE 処理は `sse_response()` の
-  共通ラッパーで `begin_job / end_job` を登録し、終了時にフラグを自動でクリアする。
-  クライアント切断時は中断フラグを立ててワーカーを止める）
+- `POST /cancel` — 実行中処理の中断要求。`{kind}`（`transcribe` / `refine` / `translate` / `analyze` / `report` /
+  `qa` / `runtime`）でその種類だけ、本文なしなら全処理を止める。対象が実行中でなければ `accepted: false`。
+  SSE 処理は `sse_response(gen, kind)` でジョブとして登録し、中断フラグはジョブごとに持つ
+  （`backend/cancel.py`）。クライアント切断時は自分のジョブだけを中断する（→ docs/design/job-queue.md）
 - `GET  /models` — 翻訳モデル一覧・状態
 - `POST /models` — 翻訳モデル切り替え（`{translator: model_id}`）
-- `POST /transcribe` — 動画→原文SRT（SSE）。エンジンが whisperx のときは
+- `POST /transcribe` — 動画→原文SRT（SSE）。`model` / `engine` を渡すとその処理だけに使う（省略時は設定の選択値）。エンジンが whisperx のときは
   faster-whisper 転写後に wav2vec2 強制アライメントで時刻を精密化（backend/align.py）
 - `POST /refine` — 原文SRT→補正SRT（翻訳モデルで保守的補正・時刻保持・SSE、任意）
 - `POST /translate` — 原文/補正SRT→日本語SRT（SSE）。`mode: "quality" | "fast"`

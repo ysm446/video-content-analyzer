@@ -2,7 +2,6 @@ import os
 import json
 import asyncio
 import queue
-import threading
 import re
 from pathlib import Path
 from typing import Optional
@@ -75,6 +74,8 @@ if (_e := _s.get("asr_engine")) in ASR_ENGINES:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # run_in_executor(None, ...) のワーカーに中断対象のジョブを引き継ぐ（backend/cancel.py）
+    asyncio.get_running_loop().set_default_executor(cancel.ContextExecutor())
     # runtime/ffmpeg がインストール済みなら PATH に追加（システムに ffmpeg が無い環境向け）
     runtime_manager.add_ffmpeg_to_path()
     print("Video Content Analyzer API が起動しました（モデルはオンデマンドでロード）")
@@ -119,39 +120,31 @@ def sse(data: dict) -> str:
     return f"data: {json.dumps(data, ensure_ascii=False)}\n\n"
 
 
-async def _guarded_stream(gen):
+async def _guarded_stream(gen, kind: str):
     """SSE ジェネレータの共通ラッパー。
 
-    - 開始時に cancel.begin_job()（フラグをクリアし「実行中」を登録）
-    - 正常終了・エラー終了時は cancel.end_job()（最後のジョブならフラグもクリア。
-      /lookup 等の非 SSE 推論が古いフラグで失敗し続けないように）
-    - クライアント切断（GeneratorExit / CancelledError）時は中断フラグを立ててワーカーを止め、
-      フラグは残す（次の begin_job() でクリアされる）
+    1 リクエストを 1 ジョブとして cancel に登録する。中断フラグはジョブごとなので、
+    同時に動いているほかの処理（チャット等）には影響しない。
+    クライアント切断（GeneratorExit / CancelledError）時は自分のジョブだけを中断し、ワーカーを止める。
     """
-    cancel.begin_job()
-    keep = False
+    job = cancel.begin_job(kind)
     try:
         async for chunk in gen:
             yield chunk
     except (GeneratorExit, asyncio.CancelledError):
-        cancel.request_cancel()
-        keep = True
+        job.event.set()
         raise
     finally:
-        cancel.end_job(keep_flag=keep)
+        cancel.end_job(job)
 
 
-def sse_response(gen) -> StreamingResponse:
-    return StreamingResponse(_guarded_stream(gen), media_type="text/event-stream")
+def sse_response(gen, kind: str) -> StreamingResponse:
+    """SSE レスポンスを作る。kind は POST /cancel で止める処理を指定するための種類名。"""
+    return StreamingResponse(_guarded_stream(gen, kind), media_type="text/event-stream")
 
 
 def sse_canceled() -> str:
-    """中断完了イベントを返す。
-
-    フラグを残したままにすると、次の SSE 処理が始まるまで /lookup などの
-    非 SSE 推論が CanceledError で失敗し続けるため、ここでクリアする。
-    """
-    cancel.clear_cancel()
+    """中断完了イベントを返す。"""
     return sse({"status": "canceled"})
 
 
@@ -450,9 +443,16 @@ def _entries_from_refine_result(
 
 # ---------- リクエストモデル ----------
 
+class CancelRequest(BaseModel):
+    # "transcribe" | "refine" | "translate" | "analyze" | "report" | "qa" | "runtime"
+    kind: Optional[str] = None
+
+
 class TranscribeRequest(BaseModel):
     video_path: str
     language: Optional[str] = None  # "en" / "zh" / "ko" など。None で自動検出
+    model: Optional[str] = None     # Whisper モデル（省略時は設定の選択値。選択は変えない）
+    engine: Optional[str] = None    # 文字起こしエンジン（同上）
 
 
 class TranslateRequest(BaseModel):
@@ -695,13 +695,13 @@ def health():
 
 
 @app.post("/cancel")
-def cancel_processing():
-    """実行中の処理（文字起こし・補正・字幕生成・分析・Q&A）の中断を要求する。
+def cancel_processing(req: Optional[CancelRequest] = None):
+    """実行中の処理の中断を要求する。kind を指定するとその種類だけ、省略時は全処理。
 
     推論ループ側が中断フラグをポーリングし、安全に停止してから
     （モデルを使い終えてから）unload する。
     """
-    accepted = cancel.request_cancel()
+    accepted = cancel.request_cancel(req.kind if req else None)
     return {"status": "ok", "accepted": accepted}
 
 
@@ -1063,7 +1063,6 @@ async def runtime_install(req: RuntimeInstallRequest):
 
     async def stream():
         loop = asyncio.get_event_loop()
-        cancel.clear_cancel()
         q: queue.Queue[tuple[str, str]] = queue.Queue()
 
         def run_install():
@@ -1086,7 +1085,7 @@ async def runtime_install(req: RuntimeInstallRequest):
             except Exception as e:
                 q.put(("error", str(e)))
 
-        th = threading.Thread(target=run_install, daemon=True)
+        th = cancel.context_thread(run_install)
         th.start()
 
         while True:
@@ -1103,7 +1102,7 @@ async def runtime_install(req: RuntimeInstallRequest):
                 yield sse({"status": "error", "message": payload})
                 break
 
-    return sse_response(stream())
+    return sse_response(stream(), "runtime")
 
 
 @app.get("/models")
@@ -1157,18 +1156,24 @@ async def transcribe(req: TranscribeRequest):
     if not video_path.exists():
         raise HTTPException(404, f"動画ファイルが見つかりません: {video_path}")
 
+    # 開始時に確定する（処理中に設定を変えられても影響を受けない）
+    used_whisper_model = req.model or asr.model_id
+    used_engine = req.engine or asr_engine
+    if used_whisper_model != asr.model_id and used_whisper_model not in runtime_manager.WHISPER_MODEL_IDS:
+        raise HTTPException(400, f"未対応の Whisper モデルです: {used_whisper_model}")
+    if used_engine not in ASR_ENGINES:
+        raise HTTPException(400, f"未対応のエンジンです: {used_engine}")
+
     async def stream():
         loop = asyncio.get_event_loop()
-        cancel.clear_cancel()
 
-        used_whisper_model = asr.model_id  # 記録用（処理中に設定を変えられても開始時のものを残す）
         align_used = None                   # 整列に成功したときだけ wav2vec2 モデル名が入る
 
         # ASR モデルが未ロードならロード（使用後は解放するため毎回必要になることがある）
-        if asr.model is None:
+        if asr.model is None or asr.loaded_id != used_whisper_model:
             yield sse({"status": "loading_model"})
             try:
-                await loop.run_in_executor(None, asr.load)
+                await loop.run_in_executor(None, asr.load, used_whisper_model)
             except Exception as e:
                 yield sse({"status": "error", "message": str(e)})
                 return
@@ -1190,7 +1195,7 @@ async def transcribe(req: TranscribeRequest):
 
         # WhisperX 方式: wav2vec2 強制アライメントで時刻を精密化（backend/align.py）。
         # 失敗しても文字起こし全体は失敗させず、元の時刻のまま続行する。
-        if asr_engine == ENGINE_WHISPERX and segments:
+        if used_engine == ENGINE_WHISPERX and segments:
             lang = req.language or detected_lang
             align_model = Aligner.model_for_language(lang)
             if align_model is None:
@@ -1247,12 +1252,12 @@ async def transcribe(req: TranscribeRequest):
 
         prov = _record_provenance(_cache_dir(str(video_path)), "transcribe", {
             "model": used_whisper_model,
-            "engine": asr_engine,
+            "engine": used_engine,
             "align_model": align_used,
         })
         yield sse({"status": "done", "srt_path": out_path, "segments": len(segments), "provenance": prov})
 
-    return sse_response(stream())
+    return sse_response(stream(), "transcribe")
 
 
 def _video_context_for_srt(srt_path: Path) -> str:
@@ -1339,7 +1344,6 @@ async def translate(req: TranslateRequest):
 
     async def stream():
         loop = asyncio.get_event_loop()
-        cancel.clear_cancel()
         translated = []
         used_model = translator.model_id  # 記録用
 
@@ -1478,7 +1482,7 @@ async def translate(req: TranslateRequest):
             })
         yield sse(done)
 
-    return sse_response(stream())
+    return sse_response(stream(), "translate")
 
 
 @app.post("/refine")
@@ -1504,7 +1508,6 @@ async def refine(req: TranslateRequest):
 
     async def stream():
         loop = asyncio.get_event_loop()
-        cancel.clear_cancel()
         refined = []
         used_model = translator.model_id  # 記録用
 
@@ -1564,7 +1567,7 @@ async def refine(req: TranslateRequest):
             })
         yield sse(done)
 
-    return sse_response(stream())
+    return sse_response(stream(), "refine")
 
 
 @app.post("/lookup")
@@ -1683,7 +1686,6 @@ async def review_analyze(req: ReviewRequest):
 
     async def stream():
         loop = asyncio.get_event_loop()
-        cancel.clear_cancel()
         transcript = req.transcript
         plan = _analysis_plan(req.analysis_mode, req.max_frames)
         reasoning_effort = normalize_reasoning_effort(req.reasoning_effort)
@@ -1847,7 +1849,7 @@ async def review_analyze(req: ReviewRequest):
         except Exception as e:
             yield sse({"status": "error", "message": str(e)})
             return
-    return sse_response(stream())
+    return sse_response(stream(), "analyze")
 
 
 def _video_meta_text(video_path: str) -> str:
@@ -1922,7 +1924,6 @@ async def review_qa(req: QARequest):
 
     async def stream():
         loop = asyncio.get_event_loop()
-        cancel.clear_cancel()
 
         if not video_reviewer.loaded:
             yield sse({"status": "loading_model"})
@@ -1996,7 +1997,7 @@ async def review_qa(req: QARequest):
             except Exception as e:
                 q.put(("error", str(e)))
 
-        th = threading.Thread(target=run_stream, daemon=True)
+        th = cancel.context_thread(run_stream)
         th.start()
 
         while True:
@@ -2021,7 +2022,7 @@ async def review_qa(req: QARequest):
                 yield sse({"status": "error", "message": payload})
                 break
 
-    return sse_response(stream())
+    return sse_response(stream(), "qa")
 
 
 @app.post("/review/toc/load")
@@ -2186,7 +2187,6 @@ async def report_generate(req: ReportGenerateRequest):
 
     async def stream():
         loop = asyncio.get_event_loop()
-        cancel.clear_cancel()
         q: queue.Queue = queue.Queue()
 
         reviewer = None
@@ -2264,7 +2264,7 @@ async def report_generate(req: ReportGenerateRequest):
                 break
             yield sse(ev)
         await fut
-    return sse_response(stream())
+    return sse_response(stream(), "report")
 
 
 @app.post("/video/info")

@@ -109,7 +109,7 @@ VRAM が解放されず残ったときは `release_vram.bat` で llama.cpp / バ
 | メソッド | パス | 説明 |
 |---|---|---|
 | `GET` | `/health` | 起動確認 |
-| `POST` | `/cancel` | 実行中処理の中断要求（全 SSE 処理共通） |
+| `POST` | `/cancel` | 実行中処理の中断要求（`kind` で種類を指定、省略時は全処理） |
 | `GET/POST` | `/models` | 翻訳モデル一覧・切り替え |
 | `POST` | `/transcribe` | 動画→原文SRT（SSE） |
 | `POST` | `/refine` | 原文SRT→補正SRT（SSE・任意） |
@@ -180,7 +180,7 @@ video-content-analyzer/
 │   ├── model_catalog.py       # models/ フォルダスキャン
 │   ├── prompts.py             # システムプロンプトのプリセット管理
 │   ├── vram.py                # VRAM 制限ユーティリティ
-│   ├── cancel.py              # 中断フラグ
+│   ├── cancel.py              # 中断フラグ（ジョブ単位）
 │   └── server.py              # FastAPI サーバー（全エンドポイント）
 ├── frontend/
 │   ├── pages/app.html         # 統合 UI

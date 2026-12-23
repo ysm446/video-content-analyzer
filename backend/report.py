@@ -23,7 +23,6 @@ import os
 import re
 import subprocess
 import tempfile
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -297,7 +296,7 @@ def select_images(
             i, k = idx
             return grab_frame(video_path, per_chapter[i][k][0], 320)
 
-        with ThreadPoolExecutor(max_workers=4) as ex:
+        with cancel.ContextExecutor(max_workers=4) as ex:
             got = list(ex.map(grab, fills))
         cancel.raise_if_canceled()
         for (i, k), img in zip(fills, got):
@@ -440,7 +439,7 @@ def generate_chapter_texts(
             if cancel.is_canceled():
                 return None
             return grab_frame(video_path, ts, CANDIDATE_MAX_SIDE)
-        with ThreadPoolExecutor(max_workers=4) as ex:
+        with cancel.ContextExecutor(max_workers=4) as ex:
             got = list(ex.map(grab, cand_ts))
         cancel.raise_if_canceled()
         frames = [im for im in got if im is not None]
@@ -943,7 +942,7 @@ def generate_report(
         img.convert("RGB").save(new_img_dir / name, format="JPEG", quality=JPEG_QUALITY, optimize=True)
         return ((ci, k), f"images/{name}")
 
-    with ThreadPoolExecutor(max_workers=4) as ex:
+    with cancel.ContextExecutor(max_workers=4) as ex:
         for res in ex.map(work, jobs):
             done_count += 1
             progress({"status": "extracting", "phase": "images", "current": done_count, "total": total})

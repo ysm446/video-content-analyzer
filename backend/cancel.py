@@ -1,74 +1,84 @@
-"""ユーザー操作による処理中断の共有フラグ。
+"""ユーザー操作による処理中断（ジョブ単位）。
 
-単一ユーザー前提のグローバルな ``threading.Event``。実行中の推論ループ
+SSE 処理 1 件を 1 ジョブとして扱い、中断フラグはジョブごとに持つ。推論ループ
 （ASR のセグメント走査・llama.cpp のストリーム読み取り）が ``is_canceled()`` を
-ポーリングし、True なら ``CanceledError`` を送出して即座に中断する。
+ポーリングし、自分のジョブに中断要求があれば ``CanceledError`` を送出して止まる。
 
-中断はワーカースレッド側で安全に行われる（推論が止まってから呼び出し側で
-モデルを unload するため、推論中 unload による事故を避けられる）。
+「自分のジョブ」は ContextVar で判定する。スレッドには自動で引き継がれないため、
+ワーカーは次のどれかで起動すること（素の ThreadPoolExecutor / Thread だと中断が効かない）:
 
-- ``POST /cancel`` が ``request_cancel()`` を呼んでフラグを立てる
-- 各 SSE ハンドラは処理開始時に ``clear_cancel()`` でフラグをクリアし、
-  ``begin_job()`` / ``end_job()`` で実行中であることを登録する
-- 実行中のジョブが無いときの ``request_cancel()`` は無視する（フラグが残ったままだと
-  ``/lookup`` などの非 SSE 推論が次の SSE 処理まで ``CanceledError`` で失敗し続けるため）
-- ジョブ終了時（正常・エラー問わず）にはフラグをクリアする
+- ``loop.run_in_executor(None, ...)`` … server.py の lifespan が既定を ``ContextExecutor`` にしている
+- ``ContextExecutor`` … 並列フレーム抽出など
+- ``context_thread()`` … 専用スレッド
+
+ジョブの外（``/lookup`` などの非 SSE 推論）では常に「中断なし」になる。
 """
 import threading
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar, copy_context
 
 
 class CanceledError(Exception):
     """ユーザーが処理を中止したことを表す。"""
 
 
-_event = threading.Event()
+class Job:
+    def __init__(self, kind: str = ""):
+        self.kind = kind
+        self.event = threading.Event()
+
+
 _lock = threading.Lock()
-_running = 0
+_jobs: list[Job] = []
+_current: ContextVar[Job | None] = ContextVar("cancel_job", default=None)
 
 
-def request_cancel() -> bool:
-    """中断を要求する（フラグを立てる）。実行中のジョブが無ければ何もせず False を返す。"""
+def begin_job(kind: str = "") -> Job:
+    """SSE 処理の開始を登録し、現在のコンテキストに結び付ける。"""
+    job = Job(kind)
     with _lock:
-        if _running <= 0:
-            return False
-        _event.set()
-        return True
+        _jobs.append(job)
+    _current.set(job)
+    return job
 
 
-def clear_cancel() -> None:
-    """フラグをクリアする（新しい処理の開始時に呼ぶ）。"""
-    _event.clear()
+def end_job(job: Job) -> None:
+    """SSE 処理の終了を登録する。
 
-
-def begin_job() -> None:
-    """SSE 処理の開始を登録する（フラグもクリアする）。"""
-    global _running
-    with _lock:
-        _running += 1
-        _event.clear()
-
-
-def end_job(*, keep_flag: bool = False) -> None:
-    """SSE 処理の終了を登録する。最後のジョブが終わったらフラグもクリアする。
-
-    keep_flag=True はクライアント切断でワーカースレッドがまだ走っているとき用
-    （フラグを残してワーカーを止める。次の begin_job() でクリアされる）。
+    切断時はワーカーがまだ走っていることがあるが、フラグはジョブ自身が持つので
+    登録を外しても中断は効き続け、後続のジョブにも影響しない。
     """
-    global _running
     with _lock:
-        _running = max(0, _running - 1)
-        if _running == 0 and not keep_flag:
-            _event.clear()
+        if job in _jobs:
+            _jobs.remove(job)
 
 
-def is_running() -> bool:
-    return _running > 0
+def request_cancel(kind: str | None = None) -> bool:
+    """実行中のジョブに中断を要求する。kind 省略時は全ジョブ。対象が無ければ False。"""
+    with _lock:
+        targets = [j for j in _jobs if kind is None or j.kind == kind]
+        for job in targets:
+            job.event.set()
+    return bool(targets)
 
 
 def is_canceled() -> bool:
-    return _event.is_set()
+    job = _current.get()
+    return job is not None and job.event.is_set()
 
 
 def raise_if_canceled() -> None:
-    if _event.is_set():
+    if is_canceled():
         raise CanceledError()
+
+
+class ContextExecutor(ThreadPoolExecutor):
+    """呼び出し元のコンテキスト（＝ジョブ）を引き継ぐ ThreadPoolExecutor。"""
+
+    def submit(self, fn, /, *args, **kwargs):
+        return super().submit(copy_context().run, fn, *args, **kwargs)
+
+
+def context_thread(target) -> threading.Thread:
+    """呼び出し元のコンテキスト（＝ジョブ）を引き継ぐデーモンスレッドを作る。"""
+    return threading.Thread(target=copy_context().run, args=(target,), daemon=True)

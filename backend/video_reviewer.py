@@ -6,7 +6,6 @@ import re
 import subprocess
 import tempfile
 import time
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import ffmpeg
@@ -696,7 +695,7 @@ class VideoReviewer:
                 return None
             return self._grab_frame_at(video_path, ts)
 
-        with ThreadPoolExecutor(max_workers=4) as ex:
+        with cancel.ContextExecutor(max_workers=4) as ex:
             results = list(ex.map(grab, timestamps))
         cancel.raise_if_canceled()
         frames: list[Image.Image] = []
@@ -754,7 +753,7 @@ class VideoReviewer:
         if not valid:
             return []
 
-        with ThreadPoolExecutor(max_workers=4) as ex:
+        with cancel.ContextExecutor(max_workers=4) as ex:
             results = list(ex.map(lambda t: self._grab_frame_at(str(p), t), [t for _i, t in valid]))
 
         out: list[dict] = []

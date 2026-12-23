@@ -63,17 +63,22 @@ _add_nvidia_dlls()
 class ASRProcessor:
     def __init__(self):
         self.model = None
-        self.model_id = MODEL_ID
+        self.model_id = MODEL_ID      # 設定で選択中のモデル
+        self.loaded_id = None         # 実際にロードされているモデル
 
     def set_model_id(self, model_id: str):
-        """使用する Whisper モデルを切り替える（ロード済みならアンロードして次回ロード時に反映）。"""
+        """使用する Whisper モデルを切り替える（次回ロード時に反映）。
+
+        文字起こし中に呼ばれることがあるので、ロード済みのモデルには触らない
+        （文字起こしのたびにアンロードするため、次の処理から新しいモデルになる）。
+        """
         if self.model_id == model_id:
             return
-        self.unload()
         self.model_id = model_id
         print(f"[ASR] モデルを {model_id} に変更（次回使用時にロード）")
 
-    def load(self):
+    def load(self, model_id: str | None = None):
+        """モデルをロードする。model_id 省略時は選択中のモデル。"""
         import ctranslate2
         from faster_whisper import WhisperModel
 
@@ -82,18 +87,21 @@ class ASRProcessor:
         else:
             device, compute = "cpu", "int8"
 
+        model_id = model_id or self.model_id
         self.model = WhisperModel(
-            self.model_id,
+            model_id,
             device=device,
             compute_type=compute,
             download_root=DOWNLOAD_ROOT,
         )
-        print(f"[ASR] Loaded faster-whisper {self.model_id} ({device}/{compute})")
+        self.loaded_id = model_id
+        print(f"[ASR] Loaded faster-whisper {model_id} ({device}/{compute})")
 
     def unload(self):
         if self.model is not None:
             del self.model
             self.model = None
+            self.loaded_id = None
             gc.collect()
             print("[ASR] モデルをアンロードしました")
 
