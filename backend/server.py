@@ -29,8 +29,9 @@ from .subtitle import segments_to_srt, srt_file_to_segments, save_srt, make_outp
 from .video_reviewer import VideoReviewer, available_review_models, get_prompts as _review_prompts, parse_timestamp_seconds
 from . import prompts as _prompts
 from . import cancel
+from .json_store import read_json, update_json
 from .partial_json import PartialReader
-from .llama_server import normalize_reasoning_effort, REASONING_EFFORTS
+from .llama_server import normalize_reasoning_effort
 from . import runtime_manager
 from . import report as report_builder
 from . import outline as outline_builder
@@ -40,15 +41,13 @@ SETTINGS_PATH = Path(__file__).parent.parent / "settings.json"
 
 def load_settings() -> dict:
     try:
-        return json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
+        return read_json(SETTINGS_PATH)
     except (FileNotFoundError, json.JSONDecodeError):
         return {}
 
 
 def save_settings(data: dict) -> None:
-    current = load_settings()
-    current.update(data)
-    SETTINGS_PATH.write_text(json.dumps(current, ensure_ascii=False, indent=2), encoding="utf-8")
+    update_json(SETTINGS_PATH, lambda current: current.update(data))
 
 
 asr = ASRProcessor()
@@ -612,6 +611,7 @@ class UISettingsRequest(BaseModel):
     analysis_detail_expanded: Optional[bool] = None
     analysis_tags_expanded: Optional[bool] = None
     analysis_scenes_expanded: Optional[bool] = None
+    analysis_spec_expanded: Optional[bool] = None
     show_analysis_panel: Optional[bool] = None
     show_qa_panel: Optional[bool] = None
     screenshot_format: Optional[str] = None  # "png" | "jpg"
@@ -717,27 +717,24 @@ def _model_label(model_id: str | None) -> str:
     return re.split(r"[\\/]", str(model_id))[-1]
 
 
-def _record_provenance(cache_dir: Path, key: str, info: dict) -> dict:
+def _record_provenance(cache_dir: Path, key: str, info: dict, drop: tuple[str, ...] = ()) -> dict:
     """処理に使ったモデル等を data.json の `provenance[key]` に記録し、記録した内容を返す。
+
+    drop には、この処理で無効になった記録のキーを渡す（文字起こしのやり直しで古くなった補正・翻訳）。
 
     記録はおまけなので、失敗しても処理本体は失敗させない。
     """
     entry = {**info, "at": datetime.now().astimezone().isoformat(timespec="seconds")}
     try:
         cache_dir.mkdir(exist_ok=True)
-        data_file = cache_dir / "data.json"
-        data: dict = {}
-        if data_file.exists():
-            try:
-                data = json.loads(data_file.read_text(encoding="utf-8"))
-            except Exception:
-                data = {}
-        prov = data.get("provenance")
-        if not isinstance(prov, dict):
-            prov = {}
-        prov[key] = entry
-        data["provenance"] = prov
-        data_file.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        def change(data: dict) -> None:
+            old = data.get("provenance")
+            prov = {k: v for k, v in old.items() if k not in drop} if isinstance(old, dict) else {}
+            prov[key] = entry
+            data["provenance"] = prov
+
+        update_json(cache_dir / "data.json", change)
     except Exception as e:
         print(f"[Provenance] 記録に失敗 ({key}): {e}")
     return entry
@@ -909,6 +906,7 @@ def get_ui_settings():
         "analysis_detail_expanded": s.get("analysis_detail_expanded", False),
         "analysis_tags_expanded": s.get("analysis_tags_expanded", True),
         "analysis_scenes_expanded": s.get("analysis_scenes_expanded", True),
+        "analysis_spec_expanded": s.get("analysis_spec_expanded", True),
         "show_analysis_panel": s.get("show_analysis_panel", True),
         "show_qa_panel": s.get("show_qa_panel", True),
         "screenshot_format": s.get("screenshot_format", "png"),
@@ -957,6 +955,8 @@ def post_ui_settings(req: UISettingsRequest):
         to_save["analysis_tags_expanded"] = bool(req.analysis_tags_expanded)
     if req.analysis_scenes_expanded is not None:
         to_save["analysis_scenes_expanded"] = bool(req.analysis_scenes_expanded)
+    if req.analysis_spec_expanded is not None:
+        to_save["analysis_spec_expanded"] = bool(req.analysis_spec_expanded)
     if req.show_analysis_panel is not None:
         to_save["show_analysis_panel"] = bool(req.show_analysis_panel)
     if req.show_qa_panel is not None:
@@ -1199,6 +1199,34 @@ def set_models(req: SetModelRequest):
     return {"status": "ok", "translator": translator.model_id}
 
 
+def _retire_derived_srts(video_path: Path) -> tuple[list[str], list[str]]:
+    """文字起こしのやり直しで古くなった補正・日本語字幕を .bak に改名する（消さずに残す）。
+
+    残したままだと、開き直したときの表示・翻訳・レポートが新しい原文より古い字幕を優先してしまう。
+    旧・横置きの字幕も cache 内へ移す（リネーム・移動のときに一緒に動くように）。
+    戻り値: (改名した元のパス, 警告文)
+    """
+    stem, cache = video_path.stem, _cache_dir(str(video_path))
+    retired: list[str] = []
+    warnings: list[str] = []
+    for suffix in ("corrected", "japanese"):
+        for folder in (cache, video_path.parent):
+            src = folder / f"{stem}.{suffix}.srt"
+            if not src.exists():
+                continue
+            dst = cache / f"{src.name}.bak"
+            n = 2
+            while dst.exists():
+                dst = cache / f"{src.name}.bak{n}"
+                n += 1
+            try:
+                src.rename(dst)
+                retired.append(str(src))
+            except OSError as e:
+                warnings.append(f"古い字幕 {src.name} を退避できませんでした: {e}")
+    return retired, warnings
+
+
 @app.post("/transcribe")
 async def transcribe(req: TranscribeRequest):
     """
@@ -1215,7 +1243,9 @@ async def transcribe(req: TranscribeRequest):
       {"status": "align_warning", "message": str}
                                            ← 未対応言語・整列失敗（元の時刻で続行）
       {"status": "saving_srt", "segments": int}
-      {"status": "done", "srt_path": str, "segments": int}
+      {"status": "transcribe_warning", "message": str}  ← 古い字幕を退避できなかった
+      {"status": "done", "srt_path": str, "segments": int, "retired": [str]}
+                                           ← retired: .bak に改名した古い補正・日本語字幕の元のパス
       {"status": "error", "message": str}
     """
     video_path = Path(req.video_path)
@@ -1315,13 +1345,16 @@ async def transcribe(req: TranscribeRequest):
 
         out_path = make_output_path(str(video_path), "original")
         await loop.run_in_executor(None, save_srt, segments_to_srt(segments), out_path)
+        retired, retire_warnings = await loop.run_in_executor(None, _retire_derived_srts, video_path)
+        for message in retire_warnings:
+            yield sse({"status": "transcribe_warning", "message": message})
 
         prov = _record_provenance(_cache_dir(str(video_path)), "transcribe", {
             "model": used_whisper_model,
             "engine": used_engine,
             "align_model": align_used,
-        })
-        yield sse({"status": "done", "srt_path": out_path, "segments": len(segments), "provenance": prov})
+        }, drop=("refine", "translate"))
+        yield sse({"status": "done", "srt_path": out_path, "segments": len(segments), "provenance": prov, "retired": retired})
 
     return sse_response(stream(), "transcribe")
 
@@ -1343,7 +1376,7 @@ def _video_context_for_srt(srt_path: Path) -> str:
         try:
             if not c.exists():
                 continue
-            data = json.loads(c.read_text(encoding="utf-8"))
+            data = read_json(c)
         except Exception:
             continue
         meta = data.get("meta") if isinstance(data, dict) else None
@@ -1532,10 +1565,12 @@ async def translate(req: TranslateRequest):
             await loop.run_in_executor(None, translator.unload)
 
         # japanese.srt を保存
-        # .original.srt → .japanese.srt、それ以外は .japanese.srt を付加
+        # .original.srt / .corrected.srt → .japanese.srt（アプリが探す名前）、それ以外は .japanese.srt を付加
         stem = srt_path.name
-        if stem.endswith(".original.srt"):
-            out_name = stem.replace(".original.srt", ".japanese.srt")
+        for source_suffix in (".original.srt", ".corrected.srt"):
+            if stem.endswith(source_suffix):
+                out_name = stem[: -len(source_suffix)] + ".japanese.srt"
+                break
         else:
             out_name = srt_path.stem + ".japanese.srt"
         out_path = str(srt_path.parent / out_name)
@@ -1788,6 +1823,8 @@ async def review_analyze(req: ReviewRequest):
                 "pass": "coarse",
                 "analysis_mode": req.analysis_mode,
             })
+            if meta.get("scene_failed"):
+                yield sse({"status": "analyze_warning", "pass": "coarse", "message": "シーン検出に失敗したため均等サンプリングで分析します"})
             try:
                 coarse_duration = float(meta.get("duration") or 0.0)
 
@@ -1945,7 +1982,7 @@ async def review_analyze(req: ReviewRequest):
 def _video_meta_text(video_path: str) -> str:
     """分析キャッシュの meta からおすすめ質問生成用の文脈テキストを作る。"""
     try:
-        data = json.loads((_cache_dir(video_path) / "data.json").read_text(encoding="utf-8"))
+        data = read_json(_cache_dir(video_path) / "data.json")
     except Exception:
         return ""
     meta = data.get("meta") if isinstance(data, dict) else None
@@ -2141,16 +2178,16 @@ def cache_save(req: CacheSaveRequest):
     data = dict(req.data)
     data["video"] = Path(req.video_path).name
     data["saved_at"] = datetime.now().astimezone().isoformat(timespec="seconds")
+
     # provenance（処理に使ったモデルの記録）はサーバーが書く。フロントの保存は丸ごと上書きなので、
     # ディスク上の記録を引き継ぐ（フロントが持っている古い写しでは上書きしない）
-    try:
-        existing = json.loads((cache / "data.json").read_text(encoding="utf-8"))
+    def change(existing: dict) -> dict:
         if isinstance(existing.get("provenance"), dict):
             data["provenance"] = existing["provenance"]
-    except Exception:
-        pass
+        return data
+
     try:
-        (cache / "data.json").write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        update_json(cache / "data.json", change)
     except Exception as e:
         raise HTTPException(500, f"キャッシュの保存に失敗: {e}")
     return {"status": "ok", "cache_dir": str(cache)}
@@ -2163,7 +2200,7 @@ def cache_load(req: CacheLoadRequest):
     if not data_file.exists():
         raise HTTPException(404, "キャッシュが見つかりません")
     try:
-        data = json.loads(data_file.read_text(encoding="utf-8"))
+        data = read_json(data_file)
     except Exception as e:
         raise HTTPException(500, f"キャッシュの読み込みに失敗: {e}")
     return {"status": "ok", "data": data}
@@ -2228,7 +2265,7 @@ def report_load(req: ReportLoadRequest):
     if not data_file.exists():
         raise HTTPException(404, "レポートがありません")
     try:
-        data = json.loads(data_file.read_text(encoding="utf-8"))
+        data = read_json(data_file)
     except Exception as e:
         raise HTTPException(500, f"report.json の読み込みに失敗: {e}")
     html_path = out_dir / "report.html"
@@ -2453,17 +2490,9 @@ def cache_patch(req: CacheSaveRequest):
     """既存の data.json に部分的なデータをマージして保存する。"""
     cache = _cache_dir(req.video_path)
     cache.mkdir(exist_ok=True)
-    data_file = cache / "data.json"
-    data: dict = {}
-    if data_file.exists():
-        try:
-            data = json.loads(data_file.read_text(encoding="utf-8"))
-        except Exception:
-            pass
-    data.update(req.data)
-    data["saved_at"] = datetime.now().astimezone().isoformat(timespec="seconds")
+    patch = {**req.data, "saved_at": datetime.now().astimezone().isoformat(timespec="seconds")}
     try:
-        data_file.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        update_json(cache / "data.json", lambda data: data.update(patch))
     except Exception as e:
         raise HTTPException(500, f"キャッシュのパッチに失敗: {e}")
     return {"status": "ok"}
@@ -2516,7 +2545,7 @@ def _is_analyzed(cache: Path) -> bool:
     if hit and hit[0] == st.st_mtime_ns and hit[1] == st.st_size:
         return hit[2]
     try:
-        data = json.loads(data_file.read_text(encoding="utf-8"))
+        data = read_json(data_file)
         result = bool(data.get("meta") or data.get("scenes") or data.get("toc"))
     except Exception:
         # 壊れた JSON 等は従来どおり存在ベースで分析済み扱い
@@ -2688,7 +2717,7 @@ def file_rename(req: FileRenameRequest):
 
     if p.is_dir():
         target = p.parent / new_name
-        if target.exists():
+        if target.exists() and not target.samefile(p):  # 大文字・小文字だけの変更は同じフォルダを指す
             raise HTTPException(409, "同名のフォルダが既に存在します")
         try:
             p.rename(target)
@@ -2704,7 +2733,7 @@ def file_rename(req: FileRenameRequest):
         raise HTTPException(400, "使用できない名前です")
     old_stem = p.stem
     target = p.parent / (new_stem + p.suffix)
-    if target.exists():
+    if target.exists() and not target.samefile(p):  # 大文字・小文字だけの変更は同じファイルを指す
         raise HTTPException(409, "同名のファイルが既に存在します")
 
     # 動画本体を最初にリネーム（再生中ロック等で失敗するならここで止まり、サイドカーは無傷）
@@ -2741,9 +2770,7 @@ def file_rename(req: FileRenameRequest):
     data_file = new_cache / "data.json"
     if data_file.exists():
         try:
-            d = json.loads(data_file.read_text(encoding="utf-8"))
-            d["video"] = target.name
-            data_file.write_text(json.dumps(d, ensure_ascii=False, indent=2), encoding="utf-8")
+            update_json(data_file, lambda d: d.update(video=target.name))
         except Exception as e:
             warnings.append(f"data.json: {e}")
 

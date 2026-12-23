@@ -1774,7 +1774,7 @@
         else if(ev.status==='extracting_audio') setProgress('transcribe',30,'音声を抽出中...')
         else if(ev.status==='loading_align_model') setProgress('transcribe',32,`整列モデルをロード中 (${ev.language})...`)
         else if(ev.status==='aligning') setProgress('transcribe',ev.total>0?35+Math.round(ev.current/ev.total*40):35,`タイミング整列中 ${ev.current}/${ev.total}`)
-        else if(ev.status==='align_warning') updateGlobalStatus('transcribe','running',`注意: ${ev.message}`)
+        else if(ev.status==='align_warning'||ev.status==='transcribe_warning') updateGlobalStatus('transcribe','running',`注意: ${ev.message}`)
         else if(ev.status==='saving_srt') setProgress('transcribe',80,`SRT 生成中 (${ev.segments})`)
       },
       refine(ev){
@@ -1838,13 +1838,19 @@
     // 開いている動画が変わっていたら画面の状態（字幕・チャプター）には触らない
     const JOB_DONE={
       async transcribe(job,ev){
+        const retired=ev.retired||[]
         const subs=await adoptSourceSrt(job,ev.srt_path,{origSrt:ev.srt_path,correctedSrt:null})
         if(isCurrentJobVideo(job)){
+          // 古い原文から作った補正・翻訳はサーバーが .bak に改名済みなので、画面からも外す
+          const {refine:_r,translate:_t,...prov}=state.provenance||{}
+          state.provenance=prov
           applyProvenance('transcribe',ev.provenance)
           state.origSrtPath=ev.srt_path; state.correctedSrtPath=null
+          const normPath=p=>p.replace(/\//g,'\\').toLowerCase()
+          if(state.jpSrtPath&&retired.some(p=>normPath(p)===normPath(state.jpSrtPath))) clearSubtitle('jp')
           if(subs) applySubtitles(subs,'orig')
         }
-        return `完了: ${ev.srt_path}`
+        return `完了: ${ev.srt_path}${retired.length?'（以前の補正・日本語字幕は .bak として残しました）':''}`
       },
       async refine(job,ev){
         const subs=await adoptSourceSrt(job,ev.srt_path,{correctedSrt:ev.srt_path})

@@ -170,7 +170,7 @@ def detect_scene_changes(video_path: str, threshold: float = SCENE_THRESHOLD) ->
         cmd = [
             "ffmpeg", "-i", video_path,
             "-vf", f"select=eq(n\\,0)+gt(scene\\,{threshold}),scale=320:-2,showinfo",
-            "-vsync", "vfr", "-frames:v", str(MAX_SCENE_CANDIDATES),
+            "-fps_mode", "vfr", "-frames:v", str(MAX_SCENE_CANDIDATES),
             "-vcodec", "mjpeg", "-q:v", "4",
             outpattern, "-y",
         ]
@@ -912,7 +912,7 @@ def generate_report(
 
     out_dir = report_dir_for(p)
     img_dir = out_dir / "images"
-    # 新しい画像は一時フォルダに書き、全部そろってから images/ と入れ替える。
+    # 新しい画像は一時フォルダに書き、本文の生成まで全部終わってから images/ と入れ替える。
     # 先に消してしまうと、中止・失敗時に前回の report.json が存在しない画像を指したままになる
     new_img_dir = out_dir / "images.new"
     if new_img_dir.exists():
@@ -950,19 +950,6 @@ def generate_report(
                 lock_files[res[0]] = res[1]
     cancel.raise_if_canceled()
 
-    # 抽出が最後まで終わったので、前回の画像を消して新しい画像に差し替える
-    if img_dir.exists():
-        for old in img_dir.glob("*"):
-            try:
-                old.unlink()
-            except OSError:
-                pass
-        try:
-            img_dir.rmdir()
-        except OSError:
-            pass
-    new_img_dir.rename(img_dir)
-
     chapters_out: list[ChapterOut] = []
     for ci, c in enumerate(norm):
         t = texts[ci] or {}
@@ -999,7 +986,21 @@ def generate_report(
     if synthesis is None and layout == "thematic":
         layout = "timeline"  # 再構成が無いのに章も出さないと空のレポートになる
 
+    # 中止できるのはここまで。前回の画像を消して新しい画像に差し替え、続けて report.* を書く
+    cancel.raise_if_canceled()
     progress({"status": "writing"})
+    if img_dir.exists():
+        for old in img_dir.glob("*"):
+            try:
+                old.unlink()
+            except OSError:
+                pass
+        try:
+            img_dir.rmdir()
+        except OSError:
+            pass
+    new_img_dir.rename(img_dir)
+
     generated_at = datetime.now().strftime("%Y-%m-%d %H:%M")
     md = build_markdown(p.stem, duration, meta, chapters_out, generated_at, synthesis=synthesis, layout=layout)
     report_path = out_dir / "report.md"

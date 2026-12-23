@@ -4,6 +4,7 @@ import threading
 import time
 from pathlib import Path
 
+from .json_store import read_json
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_MODELS_DIR = ROOT / "models"
@@ -14,7 +15,7 @@ _SKIP_DIR_NAMES = {"hub", "xet", "__pycache__"}
 def _load_settings() -> dict:
     """settings.json を読む（読み取り専用。書き込みは server.py の save_settings が行う）。"""
     try:
-        return json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
+        return read_json(SETTINGS_PATH)
     except (FileNotFoundError, json.JSONDecodeError, OSError):
         return {}
 

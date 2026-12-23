@@ -56,6 +56,8 @@
 - `source`: `"auto"`（分析生成）または `"manual"`（手動追加）
 - `bookmarks`: ユーザーが再生位置に打つしおり。チャプターと別レイヤーで、再分析でも
   保持される。編集・削除のたびに `/cache/patch` で bookmarks キーのみ即時保存
+- `data.json` と `settings.json` は `backend/json_store.py` の `read_json()` / `update_json()` で読み書きする（同時更新で変更が
+  消えないように）。JSON が壊れているときは `{ファイル名}.broken` に退避してから新しく書く
 - `provenance`: 各処理に使ったモデルの記録。**サーバーが処理完了時に書く**（`_record_provenance`）。
   文字起こし・補正・翻訳・レポートが対象で、SSE の `done` にも同じ内容を `provenance` として載せる。
   `/cache/save` は丸ごと上書きだが、ディスク上の `provenance` は引き継ぐ（フロントの写しでは上書きしない）。
@@ -75,6 +77,7 @@ video.mp4
 └── video.cache/
     ├── video.original.srt   （ASR 生成）
     ├── video.corrected.srt  （LLM 補正・任意。翻訳はこれを優先して使う）
+    ├── video.{corrected|japanese}.srt.bak  （文字起こしのやり直しで古くなった字幕。アプリは読まない。2 回目以降は .bak2 …）
     ├── video.japanese.srt   （翻訳生成）
     ├── data.json            （シーン・メタ・transcript キャッシュ）
     └── thumbnails/

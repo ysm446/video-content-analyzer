@@ -13,9 +13,10 @@
 - `GET  /models` — 翻訳モデル一覧・状態
 - `POST /models` — 翻訳モデル切り替え（`{translator: model_id}`）
 - `POST /transcribe` — 動画→原文SRT（SSE）。`model` / `engine` を渡すとその処理だけに使う（省略時は設定の選択値）。エンジンが whisperx のときは
-  faster-whisper 転写後に wav2vec2 強制アライメントで時刻を精密化（backend/align.py）
+  faster-whisper 転写後に wav2vec2 強制アライメントで時刻を精密化（backend/align.py）。
+  完了時に古い補正・日本語 SRT を `.bak` に改名し、元のパスを `done` の `retired` で返す（失敗は `transcribe_warning`）
 - `POST /refine` — 原文SRT→補正SRT（翻訳モデルで保守的補正・時刻保持・SSE、任意）
-- `POST /translate` — 原文/補正SRT→日本語SRT（SSE）。`mode: "quality" | "fast"`
+- `POST /translate` — 原文/補正SRT→日本語SRT（SSE。どちらから訳しても `{動画名}.japanese.srt`）。`mode: "quality" | "fast"`
   （quality=用語集＋動画文脈＋文脈5ペア＋先読み2行、fast=用語集・動画文脈を省略し
   文脈2ペア＋先読み1行・バッチ12行の軽量動作。設定 → 字幕 の翻訳モードで切り替え）
 - `POST /lookup` — 単語辞書検索（翻訳モデルを共用）
@@ -72,7 +73,7 @@
 - `POST /file/rename` — 動画/フォルダのリネーム（`{path, new_name}`）。動画はサイドカー
   （`.cache/` とその中の SRT・旧横置き SRT・`_screenshot/`・data.json の `video` フィールド）も
   一緒にリネーム。動画本体を先にリネームするため、再生ロック等で失敗してもサイドカーは無傷。
-  一部サイドカーの失敗は `warnings` で返す。404/400（不正文字）/409（同名あり）
+  一部サイドカーの失敗は `warnings` で返す。404/400（不正文字）/409（同名あり。大文字・小文字だけの変更は可）
 - `POST /file/move` — 動画/フォルダを別のフォルダへ移動（`{path, dest_dir, root}`。名前は変えない）。
   動画はサイドカー（`.cache/`・`_screenshot/`・`_report/`・旧横置き SRT）も一緒に移動。同じドライブ内の
   リネームのみでコピーはしない。`root` 指定時は移動元・移動先ともその配下に限る（400）。

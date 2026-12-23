@@ -89,6 +89,7 @@ AI コーディングエージェント共通の作業ルールと参照先。**
 | `backend/vram.py` | VRAM 制限ユーティリティ（全モデル共通） |
 | `backend/align.py` | wav2vec2 CTC 強制アライメント（WhisperX 移植・エンジン=whisperx 時に使用） |
 | `backend/model_catalog.py` | models/ フォルダスキャン・モデル一覧生成 |
+| `backend/json_store.py` | `settings.json` / `data.json` の読み書き（排他・一時ファイル経由）。直接 `write_text` しない |
 | `backend/outline.py` | 動画の種類プリセット（auto / presentation / talk / tutorial / footage）と、字幕主導の話題アウトライン生成。分析とレポートの両方が使う（→ docs/design/video-kinds.md） |
 | `backend/report.py` | 動画レポート（章立て＋代表画像の 1 ページ Markdown）生成。シーン変化検出＋知覚ハッシュ間引き（→ docs/design/report.md） |
 | `run_backend.py` | uvicorn 起動エントリーポイント（CUDA キャップ設定） |

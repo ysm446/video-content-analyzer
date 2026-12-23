@@ -24,6 +24,7 @@ from urllib import error, request
 import torch
 
 from . import cancel
+from .json_store import read_json
 from .align import ALIGN_MODELS, ENGINE_FASTER_WHISPER
 from .asr import MODEL_ID as WHISPER_MODEL_ID
 
@@ -73,7 +74,7 @@ _PROGRESS_EVERY_BYTES = 4 * 1024 * 1024  # 進捗イベントの間引き
 def _load_settings() -> dict:
     """settings.json を読む（読み取り専用。書き込みは server.py の save_settings が行う）。"""
     try:
-        return json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
+        return read_json(SETTINGS_PATH)
     except (FileNotFoundError, json.JSONDecodeError, OSError):
         return {}
 
