@@ -102,7 +102,7 @@ VRAM が解放されず残ったときは `release_vram.bat` で llama.cpp / バ
 
 ## API エンドポイント
 
-詳細（SSE イベント仕様含む）は [CLAUDE.md](CLAUDE.md) を参照。
+詳細（SSE イベント仕様含む）は [docs/reference/api.md](docs/reference/api.md) を参照。
 
 ### 字幕生成
 
@@ -188,7 +188,7 @@ video-content-analyzer/
 │   ├── vendor/                # lucide / marked（ローカル同梱）
 │   ├── main.js                # Electron メインプロセス
 │   └── preload.js             # IPC ブリッジ
-├── docs/                      # ドキュメント（goals / plan / progress / changelog / design）
+├── docs/                      # ドキュメント（goals / plan / progress / changelog / design / reference）
 ├── settings.json              # 永続化設定（自動生成）
 ├── run_backend.py             # uvicorn 起動エントリーポイント
 ├── start.bat                  # Windows 起動スクリプト
@@ -217,4 +217,5 @@ video-content-analyzer/
 - [docs/plan/plan.md](docs/plan/plan.md) — ロードマップ
 - [docs/plan/progress.md](docs/plan/progress.md) — 進捗・現在の状態
 - [docs/changelog.md](docs/changelog.md) — 変更履歴
+- [docs/reference/](docs/reference/) — API・データ形式・アーキテクチャ・画面構成のリファレンス
 - [docs/design/](docs/design/) — 設計レビュー・UI デザインガイドライン
