@@ -230,7 +230,7 @@ def normalize_chapters(raw: list, duration: float, kind: VideoKind) -> list[dict
     return out
 
 
-def generate_outline(reviewer, transcript: str, duration: float, kind: VideoKind, scene_hints: list[float] | None = None, output_lang: str = "ja") -> list[dict]:
+def generate_outline(reviewer, transcript: str, duration: float, kind: VideoKind, scene_hints: list[float] | None = None, output_lang: str = "ja", on_progress=None) -> list[dict]:
     """字幕から章立てを生成する。字幕が無い・失敗したときは [] を返す（呼び出し側で映像主導にフォールバック）。
 
     reviewer は VideoReviewer（ロード済み）。テキストのみの推論なのでフレームは不要。
@@ -242,6 +242,7 @@ def generate_outline(reviewer, transcript: str, duration: float, kind: VideoKind
     raw, _meta = reviewer.text_infer(
         OUTLINE_SYSTEM, prompt, max_new_tokens=1536,
         response_format={"type": "json_schema", "json_schema": {"name": "video_outline", "schema": _OUTLINE_SCHEMA}},
+        on_progress=on_progress,
     )
     try:
         data = json.loads(raw)

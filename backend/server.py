@@ -29,6 +29,7 @@ from .subtitle import segments_to_srt, srt_file_to_segments, save_srt, make_outp
 from .video_reviewer import VideoReviewer, available_review_models, get_prompts as _review_prompts, parse_timestamp_seconds
 from . import prompts as _prompts
 from . import cancel
+from .partial_json import PartialReader
 from .llama_server import normalize_reasoning_effort, REASONING_EFFORTS
 from . import runtime_manager
 from . import report as report_builder
@@ -169,6 +170,71 @@ def _snap_scene_timestamps(result: dict, frame_timestamps: list[float], interval
         if abs(nearest - sec) <= tolerance:
             m, r = divmod(int(nearest), 60)
             s["timestamp"] = f"{m}:{r:02d}"
+
+
+def _entries_to_scenes(entries: list[dict]) -> list[dict]:
+    """章の内部表現を、フロントへ返す scenes の形にする。"""
+    return [
+        {
+            "timestamp": e.get("timestamp", "0:00"),
+            "label": e.get("title", ""),
+            "description": e.get("summary", ""),
+            "start_sec": e.get("start_sec", 0.0),
+        }
+        for e in entries
+    ]
+
+
+def _partial_progress(emit, pass_name: str, list_key: str, to_entries, summary: str = ""):
+    """生成中の JSON を読み、途中経過の partial イベントを emit する on_progress を作る。
+
+    イベントは毎回その時点の全体（概要と章の一覧）を持つので、受け手は丸ごと置き換えればよい。
+    """
+    reader = PartialReader(list_key)
+    stage = ""
+
+    def on_progress(kind: str, text: str) -> None:
+        nonlocal stage
+        changed = False
+        if kind == "start":
+            reader.reset()
+            new_stage = "reading"
+        elif kind == "thinking":
+            new_stage = "thinking"
+        else:
+            new_stage = "writing"
+            changed = reader.feed(text)
+        if changed or new_stage != stage:
+            stage = new_stage
+            emit({
+                "status": "partial",
+                "pass": pass_name,
+                "stage": stage,
+                "summary": reader.summary or summary,
+                "scenes": _entries_to_scenes(to_entries(reader.items)) if reader.items else [],
+            })
+
+    return on_progress
+
+
+async def _run_emitting(fn, out: list):
+    """ブロッキング関数 fn(emit) をワーカーで実行し、emit されたイベントを順に yield する。
+
+    戻り値は out に入れる。fn の例外（中断を含む）はそのまま送出する。
+    """
+    loop = asyncio.get_running_loop()
+    q: queue.Queue = queue.Queue()
+
+    def run():
+        try:
+            return fn(q.put)
+        finally:
+            q.put(None)
+
+    fut = loop.run_in_executor(None, run)
+    while (ev := await loop.run_in_executor(None, q.get)) is not None:
+        yield ev
+    out.append(await fut)
 
 
 def _analysis_warnings(gen_meta: dict, pass_name: str) -> list[dict]:
@@ -1671,6 +1737,7 @@ async def review_analyze(req: ReviewRequest):
       {"status": "loading_model"}
       {"status": "extracting_frames"}
       {"status": "analyzing", "count": int, "interval": float, "duration": float}
+      {"status": "partial", "pass": str, "stage": str, "summary": str, "scenes": list}  ← 途中経過（仮）
       {"status": "done", "result": dict, "meta": dict}
       {"status": "error", "message": str}
     """
@@ -1690,6 +1757,7 @@ async def review_analyze(req: ReviewRequest):
         plan = _analysis_plan(req.analysis_mode, req.max_frames)
         reasoning_effort = normalize_reasoning_effort(req.reasoning_effort)
         kind = outline_builder.resolve_kind(req.video_kind, transcript)
+        topic_led = kind.basis != outline_builder.BASIS_VISUAL and bool(transcript.strip())
 
         try:
             if not video_reviewer.loaded:
@@ -1721,10 +1789,22 @@ async def review_analyze(req: ReviewRequest):
                 "analysis_mode": req.analysis_mode,
             })
             try:
-                coarse_result = await loop.run_in_executor(
-                    None, video_reviewer.analyze_frames, frames, transcript, meta.get("timestamps", []), req.output_lang,
-                    False, reasoning_effort
-                )
+                coarse_duration = float(meta.get("duration") or 0.0)
+
+                def coarse_entries(items: list[dict]) -> list[dict]:
+                    if topic_led:
+                        return []   # 章は後で字幕から作るので、映像からの章は見せない（概要だけ）
+                    partial = {"scenes": [dict(s) for s in items]}
+                    _snap_scene_timestamps(partial, meta.get("timestamps") or [], meta.get("interval"))
+                    return _build_toc_entries(partial, coarse_duration)
+
+                out: list = []
+                async for ev in _run_emitting(lambda emit: video_reviewer.analyze_frames(
+                    frames, transcript, meta.get("timestamps", []), req.output_lang, False, reasoning_effort,
+                    on_progress=_partial_progress(emit, "coarse", "scenes", coarse_entries),
+                ), out):
+                    yield sse(ev)
+                coarse_result = out[0]
             except cancel.CanceledError:
                 yield sse_canceled()
                 return
@@ -1743,13 +1823,21 @@ async def review_analyze(req: ReviewRequest):
 
             # 話題主導の種類（プレゼン・対談・チュートリアル）: 字幕からアウトラインを作って
             # 映像主導の scenes を置き換える。字幕が無い・失敗したら映像主導のまま続行
-            if kind.basis != outline_builder.BASIS_VISUAL and transcript.strip():
+            if topic_led:
                 hints = (meta.get("timestamps") or []) if (kind.basis == outline_builder.BASIS_BOTH and meta.get("mode") == "scene") else None
                 yield sse({"status": "outlining", "kind": kind.id, "target": outline_builder.chapter_target(kind, duration)})
                 try:
-                    outline_entries = await loop.run_in_executor(
-                        None, outline_builder.generate_outline, video_reviewer, transcript, duration, kind, hints, req.output_lang
-                    )
+                    out = []
+                    async for ev in _run_emitting(lambda emit: outline_builder.generate_outline(
+                        video_reviewer, transcript, duration, kind, hints, req.output_lang,
+                        on_progress=_partial_progress(
+                            emit, "outline", "chapters",
+                            lambda items: outline_builder.normalize_chapters(items, duration, kind),
+                            str(coarse_result.get("summary") or ""),
+                        ),
+                    ), out):
+                        yield sse(ev)
+                    outline_entries = out[0]
                 except cancel.CanceledError:
                     raise
                 except Exception as e:
@@ -1765,6 +1853,15 @@ async def review_analyze(req: ReviewRequest):
             if int(plan["refine_limit"]) > 0 and entries:
                 targets = _select_refine_targets(entries, duration, plan)
                 refined_entries: list[dict] = []
+
+                def refine_partial() -> str:
+                    return sse({
+                        "status": "partial", "pass": "refine", "stage": "refining",
+                        "summary": coarse_result.get("summary", ""),
+                        "scenes": _entries_to_scenes(_merge_toc_entries(entries + refined_entries, duration) if refined_entries else entries),
+                    })
+
+                yield refine_partial()
                 for idx, ch in enumerate(targets, start=1):
                     start = float(ch.get("start_sec", 0.0))
                     end = float(ch.get("end_sec", start))
@@ -1800,6 +1897,7 @@ async def review_analyze(req: ReviewRequest):
                             r_result, start, end, duration
                         )
                         refined_entries.extend(rel_entries)
+                        yield refine_partial()
                     except cancel.CanceledError:
                         raise
                     except Exception as e:
@@ -1828,15 +1926,7 @@ async def review_analyze(req: ReviewRequest):
                     "reasoning_effort": reasoning_effort if video_reviewer.reasoning_effort_supported() else None,
                     "at": datetime.now().astimezone().isoformat(timespec="seconds"),
                 },
-                "scenes": [
-                    {
-                        "timestamp": e.get("timestamp", "0:00"),
-                        "label": e.get("title", ""),
-                        "description": e.get("summary", ""),
-                        "start_sec": e.get("start_sec", 0.0),
-                    }
-                    for e in entries
-                ],
+                "scenes": _entries_to_scenes(entries),
             }
 
             # キャッシュキーは実際の抽出パラメータで作る（req.max_frames ではなく

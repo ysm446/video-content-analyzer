@@ -459,7 +459,7 @@ class VideoReviewer:
             {"role": "user", "content": content},
         ]
 
-    def _infer(self, frames: list[Image.Image], system: str, prompt: str, max_new_tokens: int, timestamps: list[float] | None = None, response_format: dict | None = None, reasoning_effort: str = DEFAULT_REASONING_EFFORT) -> tuple[str, dict]:
+    def _infer(self, frames: list[Image.Image], system: str, prompt: str, max_new_tokens: int, timestamps: list[float] | None = None, response_format: dict | None = None, reasoning_effort: str = DEFAULT_REASONING_EFFORT, on_progress=None) -> tuple[str, dict]:
         """推論して (テキスト, 生成メタ) を返す。
 
         メタは {"usage", "finish_reason", "elapsed_seconds", "frames_used"}。
@@ -471,7 +471,7 @@ class VideoReviewer:
             frames, system, prompt, max_new_tokens, timestamps, reasoning_effort
         )
         try:
-            result, gen_meta = _vision_server.chat_with_meta(self.model_id, messages, max_new_tokens, response_format, reasoning_effort)
+            result, gen_meta = _vision_server.chat_with_meta(self.model_id, messages, max_new_tokens, response_format, reasoning_effort, on_progress)
         except RuntimeError as exc:
             msg = str(exc)
             if "failed to process image" not in msg:
@@ -490,7 +490,7 @@ class VideoReviewer:
                 retry_timestamps,
                 max_pixels=retry_pixels,
             )
-            result, gen_meta = _vision_server.chat_with_meta(self.model_id, messages, max_new_tokens, response_format, reasoning_effort)
+            result, gen_meta = _vision_server.chat_with_meta(self.model_id, messages, max_new_tokens, response_format, reasoning_effort, on_progress)
             budget_info = {
                 "frames_used": len(retry_frames),
                 "tokens_per_frame": retry_pixels // (28 * 28),
@@ -1211,7 +1211,7 @@ class VideoReviewer:
                 break
         return "\n".join(rows)
 
-    def analyze_frames(self, frames: list[Image.Image], transcript: str = "", timestamps: list[float] = [], output_lang: str = "ja", scenes_only: bool = False, reasoning_effort: str = DEFAULT_REASONING_EFFORT) -> dict:
+    def analyze_frames(self, frames: list[Image.Image], transcript: str = "", timestamps: list[float] = [], output_lang: str = "ja", scenes_only: bool = False, reasoning_effort: str = DEFAULT_REASONING_EFFORT, on_progress=None) -> dict:
         self._ensure_loaded()
         prompt = self._build_analyze_prompt(transcript, timestamps, output_lang, scenes_only)
         # scenes_only（refine用）は summary/tags/genre を生成しないので出力上限を抑える
@@ -1224,6 +1224,7 @@ class VideoReviewer:
             timestamps=timestamps or None,
             response_format=_analysis_response_format(scenes_only),
             reasoning_effort=reasoning_effort,
+            on_progress=on_progress,
         )
         clean = self._strip_code_fences(raw)
         # json_schema 制約により通常はそのままパースできる。フォールバックは
@@ -1249,7 +1250,7 @@ class VideoReviewer:
         """ロード中のモデルが思考の強さ（reasoning_effort）の指定に対応しているか。"""
         return _vision_server.supports_reasoning_effort()
 
-    def text_infer(self, system: str, prompt: str, max_new_tokens: int = 1024, response_format: dict | None = None) -> tuple[str, dict]:
+    def text_infer(self, system: str, prompt: str, max_new_tokens: int = 1024, response_format: dict | None = None, reasoning_effort: str = DEFAULT_REASONING_EFFORT, on_progress=None) -> tuple[str, dict]:
         """フレーム無しのテキストのみ推論（アウトライン生成等）。(テキスト, 生成メタ) を返す。"""
         self._ensure_loaded()
         messages = [
@@ -1257,7 +1258,7 @@ class VideoReviewer:
             {"role": "user", "content": prompt},
         ]
         t0 = time.time()
-        raw, gen_meta = _vision_server.chat_with_meta(self.model_id, messages, max_new_tokens, response_format, reasoning_effort)
+        raw, gen_meta = _vision_server.chat_with_meta(self.model_id, messages, max_new_tokens, response_format, reasoning_effort, on_progress)
         gen_meta = dict(gen_meta or {})
         gen_meta["elapsed_seconds"] = round(time.time() - t0, 2)
         return self._clean_generated_text(raw), gen_meta

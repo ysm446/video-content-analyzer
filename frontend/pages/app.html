@@ -426,6 +426,9 @@
     .scene-info{display:flex;flex-direction:column;gap:3px;min-width:0}
     .scene-item[data-start]{cursor:pointer}
     .scene-item[data-start]:hover{filter:brightness(1.08)}
+    .analysis-partial-note{display:flex;align-items:center;gap:8px;margin-bottom:8px;font-size:12px;color:var(--text-dim)}
+    #genreTag:empty{display:none}
+    .analysis-partial-note[hidden]{display:none}
     .scene-time{font-size:11px;color:var(--accent);font-variant-numeric:tabular-nums;white-space:nowrap}
     .scene-text{font-size:12px;line-height:1.5}
     .toc-row{display:grid;grid-template-columns:86px minmax(0,1fr) 64px;gap:8px;align-items:start;padding:8px 10px;background:var(--surface2);border:1px solid var(--border);border-radius:6px}
@@ -799,6 +802,7 @@
                     </button>
                     <div class="analysis-section-body" id="scenesSectionBody">
                       <div class="result-row" id="tocResult" style="margin-bottom:8px"></div>
+                      <div class="analysis-partial-note" id="analysisPartialNote" role="status" hidden><span class="status-bar-dot running"></span><span id="analysisPartialText"></span></div>
                       <div class="scenes-list" id="scenesList"></div>
                     </div>
                   </section>
@@ -1789,7 +1793,14 @@
         else if(ev.status==='extracting_frames') setProgress('analyze',35,'フレーム抽出中...')
         else if(ev.status==='analyzing'){
           if(Number(ev.duration)>0) job.duration=Number(ev.duration)
-          setProgress('analyze',60,`${ev.count} 枚を分析中（${ev.mode==='scene'?'シーン検出':'均等'}）`)
+          setProgress('analyze',50,`${ev.count} 枚の画像を読み込み中（${ev.mode==='scene'?'シーン検出':'均等'}）`)
+        }
+        else if(ev.status==='partial'){
+          job.partial={stage:ev.stage,summary:ev.summary||'',scenes:ev.scenes||[]}
+          const outline=ev.pass==='outline', n=job.partial.scenes.length
+          if(ev.stage==='thinking') setProgress('analyze',outline?80:55,'モデルが思考中...')
+          else if(ev.stage==='writing') setProgress('analyze',outline?85:60,n?`チャプターを作成中（${n} 件）`:'概要を作成中...')
+          if(activeAnalysisPartial()) renderAnalysisPartial(job.partial)
         }
         else if(ev.status==='outlining') setProgress('analyze',80,`字幕から章立てを作成中（目安 ${ev.target} 章）`)
         else if(ev.status==='analyze_warning'||ev.status==='refine_warning') setProgress('analyze',70,`注意: ${ev.message}`)
@@ -1925,10 +1936,12 @@
           else if(ev.status==='error') text=ev.message
           else if(!job.canceling) JOB_PROGRESS[kind](ev,job)
         })
+        endAnalysisPartial(job)
         if(done){ text=await JOB_DONE[kind](job,done); outcome='done' }
       }catch(e){ outcome='error'; text=e.message }
       finally{
         modelLoad?.finish()
+        endAnalysisPartial(job)
         _runningJob=null
         endCancelable()
       }
@@ -2110,6 +2123,7 @@
       document.getElementById('detailText').innerHTML = ''
       document.getElementById('scenesList').innerHTML = ''
       document.getElementById('tagsWrap').innerHTML = ''
+      hideAnalysisPartialNote()
       updateTocSaveButton()
     }
 
@@ -2117,6 +2131,7 @@
       const btn=document.getElementById('saveTocBtn')
       if(!btn) return
       const hasDraft=Array.isArray(state.tocData?.toc) && state.tocData.toc.length>0
+      if(activeAnalysisPartial()){ btn.disabled=true; btn.title='分析が終わると保存できます'; return }
       btn.disabled=!hasDraft || !state.tocDirty
       btn.title = !hasDraft ? '保存できるチャプターがありません' : (state.tocDirty ? 'チャプター下書きを保存' : '保存済みです')
     }
@@ -2168,8 +2183,60 @@
       return `${m}:${ss}`
     }
 
+    // ---- 動画分析の途中経過（仮表示）----
+    // 実行中の処理（job.partial）だけに持ち、state.tocData には入れない。だから中止・失敗しても
+    // 元のチャプターへ戻せる。確定前は並べ替えや統合で変わるため、編集・保存はさせない
+    function activeAnalysisPartial(){
+      const p=_runningJob?.partial
+      if(!p||_runningJob.videoPath!==state.videoPath||state.editingSceneId) return null   // 編集中の入力は消さない
+      return p.summary||p.scenes.length ? p : null
+    }
+    const PARTIAL_STAGE={reading:'読み込み中',thinking:'思考中',writing:'作成中',refining:'細かく見直し中'}
+    function renderAnalysisPartial(p){
+      const show=(id,on)=>{ document.getElementById(id).style.display=on?'':'none' }
+      show('analysisDetail',true); show('analysisEmpty',false)
+      document.getElementById('summaryToggleBtn').closest('.analysis-section').style.display=p.summary?'':'none'
+      document.getElementById('tagsToggleBtn').closest('.analysis-section').style.display='none'
+      show('detailSection',false)
+      setAnalysisSectionExpanded('summary', state.analysisExpanded.summary !== false)
+      setAnalysisSectionExpanded('scenes', state.analysisExpanded.scenes !== false)
+      document.getElementById('genreTag').textContent=''
+      document.getElementById('summaryText').textContent=p.summary
+      document.getElementById('tocResult').style.display='none'
+      document.getElementById('analysisPartialNote').hidden=false
+      document.getElementById('analysisPartialText').textContent=
+        `分析中（仮）: ${PARTIAL_STAGE[p.stage]||'作成中'}・${p.scenes.length} 件。確定前のため編集できません`
+      document.getElementById('scenesList').innerHTML=p.scenes.map(s=>
+        `<div class="scene-item" data-start="${Number(s.start_sec)||0}"><div class="scene-info"><span class="scene-time">${escHtml(s.timestamp)}</span>`
+        +`<span class="scene-text">${s.label?`${escHtml(s.label)}: `:''}${escHtml(s.description||'')}</span></div></div>`).join('')
+      updateTocSaveButton()
+    }
+    // 仮表示をやめて、手元のチャプター（無ければ空の表示）に戻す
+    function endAnalysisPartial(job){
+      const shown=!!job.partial&&!document.getElementById('analysisPartialNote').hidden
+      job.partial=null
+      if(!shown||state.videoPath!==job.videoPath) return
+      hideAnalysisPartialNote()
+      if(state.tocData) renderAnalysisDetail(analysisFromTocData(state.tocData))
+      else{
+        document.getElementById('analysisDetail').style.display='none'
+        document.getElementById('analysisEmpty').style.display='flex'
+        document.getElementById('summaryToggleBtn').closest('.analysis-section').style.display='none'
+        document.getElementById('summaryText').textContent=''
+        document.getElementById('scenesList').innerHTML=''
+      }
+      updateTocSaveButton()
+    }
+    function hideAnalysisPartialNote(){
+      document.getElementById('analysisPartialNote').hidden=true
+      document.getElementById('tocResult').style.display=''
+    }
+
     function renderAnalysisDetail(result){
       if(!result) return
+      const partial=activeAnalysisPartial()
+      if(partial){ renderAnalysisPartial(partial); return }
+      hideAnalysisPartialNote()
       renderProvenance()   // 分析の記録（meta.analysis）と provenance を反映
       document.getElementById('analysisDetail').style.display = 'block'
       document.getElementById('detailAnalysis').style.display = 'block'
@@ -3220,6 +3287,8 @@
       // 開いていない間に終わった再分析の結果（未保存）を下書きとして出す
       const draft=_analysisDrafts.get(p)
       if(draft) showAnalysisDraft(draft.result,p,draft.videoKind)
+      const partial=activeAnalysisPartial()
+      if(partial) renderAnalysisPartial(partial)   // 分析中の動画を開き直したときは途中経過を出す
       highlightActiveFileRow()
     }
 

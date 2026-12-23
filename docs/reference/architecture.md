@@ -81,6 +81,7 @@ asyncio.run_in_executor(None, ...) でブロッキング推論を非同期化
 - VL モデルは Q&A のために分析後も VRAM に保持（モデル管理ポップアップでアンロード）
 - ASR は使用後即アンロード（VL と VRAM を共有するため）
 - 翻訳と辞書検索は `translator` インスタンスを共用（`translator_lookup` は廃止済み）
+- 動画分析は生成中の JSON から完成した概要・章だけを取り出し（`backend/partial_json.py`）、途中経過として SSE で送る
 - 動画分析の JSON 出力は llama-server の `response_format`（json_schema → GBNF）で構文制約。
   JSON サルベージ機構は打ち切り・旧サーバー向けの保険として存続
 - フレーム枚数×1枚あたり解像度は送信前に `LLAMA_CPP_CTX` に収まるよう自動配分

@@ -289,20 +289,28 @@ class LlamaServerManager:
         return request.urlopen(req, timeout=LLAMA_HTTP_TIMEOUT)
 
     def chat_with_meta(self, model_id: str, messages: list[dict], max_tokens: int, response_format: dict | None = None,
-                       reasoning_effort: str = DEFAULT_REASONING_EFFORT) -> tuple[str, dict]:
+                       reasoning_effort: str = DEFAULT_REASONING_EFFORT, on_progress=None) -> tuple[str, dict]:
         """非ストリーミング相当の推論。(テキスト, {"usage", "finish_reason"}) を返す。
 
         中断に即応するため内部はストリーミング（stream_chat_with_meta）で受信し、
         トークン行ごとに cancel.is_canceled() を確認する。中断時は接続を閉じて
         llama-server の生成を止め、CanceledError を送出する。
         finish_reason が "length" のときは max_tokens で打ち切られている。
+
+        on_progress(stage, text) を渡すと途中経過を受け取れる。stage は "start"（推論の開始。再試行でも
+        呼ばれるので溜めた内容を捨てる）/ "thinking"（思考中・text は空）/ "text"（本文の断片）。
         """
+        if on_progress:
+            on_progress("start", "")
         parts: list[str] = []
-        gen = self.stream_chat_with_meta(model_id, messages, max_tokens, response_format, reasoning_effort)
+        gen = self.stream_chat_with_meta(model_id, messages, max_tokens, response_format, reasoning_effort,
+                                         on_thinking=(lambda: on_progress("thinking", "")) if on_progress else None)
         meta: dict = {"usage": {}, "finish_reason": ""}
         while True:
             try:
                 parts.append(next(gen))
+                if on_progress:
+                    on_progress("text", parts[-1])
             except StopIteration as stop:
                 if isinstance(stop.value, dict):
                     meta = stop.value
@@ -310,7 +318,7 @@ class LlamaServerManager:
         return "".join(parts).strip(), meta
 
     def stream_chat_with_meta(self, model_id: str, messages: list[dict], max_tokens: int, response_format: dict | None = None,
-                              reasoning_effort: str = DEFAULT_REASONING_EFFORT):
+                              reasoning_effort: str = DEFAULT_REASONING_EFFORT, on_thinking=None):
         """ストリーミング推論。content の断片を yield し、終了時に {"usage", "finish_reason"} を return する。
 
         llama-server は HTTP 200 でストリームを始めた後のエラー（画像処理失敗・コンテキスト超過等）を
@@ -351,6 +359,8 @@ class LlamaServerManager:
                         if choice.get("finish_reason"):
                             finish_reason = str(choice["finish_reason"])
                         delta = choice.get("delta") or {}
+                        if on_thinking and delta.get("reasoning_content"):
+                            on_thinking()
                         content = delta.get("content")
                         if isinstance(content, str) and content:
                             yield content

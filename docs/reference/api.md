@@ -191,6 +191,9 @@ error             → {message}
 loading_model     → VL モデルが未ロードの場合のみ
 extracting_frames → {pass: "coarse"} / refine 時は {pass: "refine", current, total, range}
 analyzing         → {count, interval, duration, mode, pass, analysis_mode}
+partial           → {pass, stage, summary, scenes}（途中経過。毎回その時点の全体を持つので丸ごと置き換える。
+                     pass: coarse / outline / refine、stage: reading / thinking / writing / refining。
+                     字幕から章を作るときは coarse の scenes は空。確定した結果は done を使う）
 outlining         → {kind, target}（video_kind が話題主導で字幕があるとき。字幕から章立てを生成中）
 analyze_warning   → {pass, message}（トークン上限打ち切り・コンテキスト予算による
                      フレーム間引き/解像度削減・画像処理エラーの縮小リトライを通知）
